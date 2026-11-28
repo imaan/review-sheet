@@ -775,8 +775,12 @@ footer#legend { display: none; }
 .cover details { max-width: 40em; }
 .cover summary { cursor: pointer; list-style: none; font-size: 15px; opacity: .85; display: inline-flex; align-items: center; gap: 8px; min-height: 44px; }
 .cover summary::-webkit-details-marker { display: none; }
-.cover summary::before { content: "+"; width: 22px; height: 22px; border-radius: 50%; border: 1px solid rgba(255,255,255,.5); display: inline-flex; align-items: center; justify-content: center; font-size: 15px; }
-.cover details[open] summary::before { content: "−"; }
+.cover summary::before { content: ""; width: 22px; height: 22px; border-radius: 50%; border: 1px solid rgba(255,255,255,.55);
+  background: linear-gradient(#fff, #fff) center / 10px 1.5px no-repeat, linear-gradient(#fff, #fff) center / 1.5px 10px no-repeat; }
+.cover details[open] summary::before { background: linear-gradient(#fff, #fff) center / 10px 1.5px no-repeat; }
+/* Changed text on the coloured cover: a light veil instead of the yellow used on white cards. */
+.cover .chg, .cover h2.chg { background: rgba(255,255,255,.14); box-shadow: -3px 0 0 0 rgba(255,255,255,.75); color: inherit; }
+.cover .recap * { color: inherit; border-color: rgba(255,255,255,.45); }
 .cover .recap { font-size: 16px; line-height: 1.55; opacity: .92; padding: 4px 0 8px; }
 .cover .recap a { color: #fff; }
 .cover .start { background: #fff; color: var(--project); border: 0; border-radius: 10px; font: inherit; font-size: 17px; font-weight: var(--fw-semibold); min-height: 48px; padding: 0 30px; cursor: pointer; transition-property: transform; transition-duration: .15s; }
@@ -2174,7 +2178,7 @@ def build_page(spec, has_intro, narr=None):
         cards_html.append(INTRO_CARD_TEMPLATE.format(
             eyebrow=" &middot; ".join(parts),
             title=html.escape(spec["title"]),
-            meta=f"{n} {'card' if n == 1 else 'cards'} &middot; about {minutes} {'minute' if minutes == 1 else 'minutes'}",
+            meta=f"{n} {'card' if n == 1 else 'cards'} &middot; about {minutes} min to go through",
             recap_html=(f'<details><summary>Where we left off</summary><div class="recap body">{recap}</div></details>'
                         if recap else "<span></span>"),
         ))
