@@ -2268,6 +2268,9 @@ h1 { font-size: 28px; line-height: 1.1; letter-spacing: -.01em; margin: 0; }
 .sub { color: var(--muted); font-size: 14px; margin: 6px 0 14px; }
 .offline { display: none; background: var(--warn-bg); border: 1px solid #ecd9b0; color: #5e4310; border-radius: 12px; padding: 10px 12px; font-size: 14px; margin-bottom: 12px; }
 .offline.show { display: block; }
+.notify { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; font-size: 14px; color: var(--muted); margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.notify[hidden] { display: none; }
+.notify button { border: 0; background: var(--ink); color: #fff; border-radius: 10px; min-height: 40px; padding: 0 14px; font-size: 14px; }
 .tools { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
 .tools input { flex: 1 1 200px; min-height: 40px; border: 1px solid var(--line); border-radius: 10px; padding: 0 12px; background: var(--surface); font-size: 16px; }
 .chip { border: 1px solid var(--line); background: var(--surface); color: var(--muted); border-radius: 999px; min-height: 36px; padding: 0 12px; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; }
@@ -2315,6 +2318,7 @@ h1 { font-size: 28px; line-height: 1.1; letter-spacing: -.01em; margin: 0; }
 <div class="wrap">
   <div class="top"><h1>Waiting for you</h1><span class="conn" id="conn"><i></i><span>Mac connected</span></span></div>
   <p class="sub" id="sub"></p>
+  <div class="notify" id="notify" hidden><span id="notify-text"></span> <button type="button" id="notify-on">Turn on notifications</button></div>
   <div class="offline" id="offline">Can't reach the Mac. It may be asleep or off Wi-Fi. Threads come back as soon as it is reachable, and nothing you answered is lost.</div>
   <div class="tools">
     <input id="q" type="search" placeholder="Search threads and your answers" aria-label="Search threads and your answers">
@@ -2469,6 +2473,34 @@ document.getElementById('list').addEventListener('click', function (e) {
   drawPanes(); render();
 });
 addEventListener('resize', drawPanes);
+/* Phone notifications: need the secure (https) address, and on an iPhone the home screen app. */
+(function () {
+  var box = document.getElementById('notify'), txt = document.getElementById('notify-text'), btn = document.getElementById('notify-on');
+  var ios = /iPhone|iPad/.test(navigator.userAgent), standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  if (location.protocol !== 'https:') return;
+  if (ios && !standalone) { txt.textContent = 'For notifications, tap Share, then Add to Home Screen, and open it from there.'; btn.hidden = true; box.hidden = false; return; }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return;
+  function b64(s) { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; var raw = atob(s), out = new Uint8Array(raw.length); for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i); return out; }
+  navigator.serviceWorker.register(q('/sw.js'), { scope: '/' }).then(function (reg) {
+    return reg.pushManager.getSubscription().then(function (sub) {
+      if (sub && Notification.permission === 'granted') return;
+      txt.textContent = 'Get a buzz when a thread is waiting for you.'; box.hidden = false;
+      btn.addEventListener('click', function () {
+        btn.disabled = true;
+        Notification.requestPermission().then(function (perm) {
+          if (perm !== 'granted') throw new Error('Notifications are blocked in this browser’s settings.');
+          return fetch(q('/api/push/key')).then(function (r) { return r.json(); });
+        }).then(function (k) {
+          return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64(k.key) });
+        }).then(function (sub) {
+          return fetch(q('/api/push/subscribe'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ subscription: sub.toJSON() }) });
+        }).then(function () { txt.textContent = 'Notifications are on.'; btn.hidden = true; setTimeout(function () { box.hidden = true; }, 4000); })
+          .catch(function (e) { txt.textContent = e.message || 'Could not turn on notifications.'; btn.disabled = false; });
+      });
+    });
+  }).catch(function () {});
+})();
+
 document.getElementById('q').addEventListener('input', render);
 document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') load(); });
 load();
@@ -3114,6 +3146,121 @@ def hub_request(info, method, path, payload=None, timeout=5):
         return json.loads(r.read() or b"{}")
 
 
+# ---------------------------------------------------------------- phone notifications (Web Push)
+# A push service only needs a signed note saying the message comes from this hub (VAPID, RFC 8292).
+# The push carries no content; the hub's service worker asks the hub what is new and shows that.
+# Python's standard library has no elliptic-curve signing, so ES256 (ECDSA on P-256) is done here.
+
+_P256_P = 2 ** 256 - 2 ** 224 + 2 ** 192 + 2 ** 96 - 1
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P256_G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+           0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+
+
+def _ec_add(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    p = _P256_P
+    if a[0] == b[0]:
+        if (a[1] + b[1]) % p == 0:
+            return None
+        lam = (3 * a[0] * a[0] - 3) * pow(2 * a[1], p - 2, p) % p
+    else:
+        lam = (b[1] - a[1]) * pow(b[0] - a[0], p - 2, p) % p
+    x = (lam * lam - a[0] - b[0]) % p
+    return x, (lam * (a[0] - x) - a[1]) % p
+
+
+def _ec_mul(k, point):
+    result = None
+    while k:
+        if k & 1:
+            result = _ec_add(result, point)
+        point = _ec_add(point, point)
+        k >>= 1
+    return result
+
+
+def _b64url(data):
+    import base64
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def vapid_keys():
+    """This hub's signing key, made once and kept with its other keys."""
+    path = hub_dir() / "vapid.json"
+    saved = read_session(path)
+    if not saved.get("d"):
+        d = secrets.randbelow(_P256_N - 1) + 1
+        x, y = _ec_mul(d, _P256_G)
+        saved = {"d": str(d), "public": _b64url(b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big"))}
+        write_session(path, saved)
+    return int(saved["d"]), saved["public"]
+
+
+def es256_sign(d, message):
+    z = int.from_bytes(hashlib.sha256(message).digest(), "big")
+    while True:
+        k = secrets.randbelow(_P256_N - 1) + 1
+        r = _ec_mul(k, _P256_G)[0] % _P256_N
+        s = pow(k, _P256_N - 2, _P256_N) * (z + r * d) % _P256_N
+        if r and s:
+            return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def send_push(subscription, d, public):
+    """Wake one subscribed device. Returns the push service's HTTP status (201 means delivered)."""
+    import urllib.request
+    from urllib.parse import urlparse
+    endpoint = subscription["endpoint"]
+    u = urlparse(endpoint)
+    header = _b64url(json.dumps({"typ": "JWT", "alg": "ES256"}).encode())
+    claims = _b64url(json.dumps({"aud": f"{u.scheme}://{u.netloc}", "exp": int(time.time()) + 12 * 3600,
+                                 "sub": "https://github.com/imaan/review-sheet"}).encode())
+    signing_input = f"{header}.{claims}".encode()
+    jwt = f"{header}.{claims}.{_b64url(es256_sign(d, signing_input))}"
+    req = urllib.request.Request(endpoint, data=b"", method="POST", headers={
+        "Authorization": f"vapid t={jwt}, k={public}", "TTL": "86400", "Urgency": "high", "Content-Length": "0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 0
+
+
+HUB_SW = """'use strict';
+// Review Sheet hub service worker: shows a notification when the hub says a thread is waiting.
+var KEY = new URL(self.location).searchParams.get('t') || '';
+self.addEventListener('install', function () { self.skipWaiting(); });
+self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });
+self.addEventListener('push', function (e) {
+  e.waitUntil(fetch('/api/threads?t=' + encodeURIComponent(KEY), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
+    var now = d.now, waiting = d.threads.filter(function (t) { return t.state === 'waiting' && !(t.snoozed_until > now); });
+    if (!waiting.length) return self.registration.showNotification('Review Sheet', { body: 'Notifications are on.', tag: 'review-sheet' });
+    var t = waiting[0];
+    var more = waiting.length > 1 ? ' ' + (waiting.length - 1) + ' more waiting.' : '';
+    return self.registration.showNotification((t.source ? t.source + ': ' : '') + t.title, {
+      body: t.cards + (t.cards === 1 ? ' card' : ' cards') + ' waiting for you.' + more, tag: 'thread-' + t.id,
+      data: { url: '/t/' + t.id + '/?t=' + encodeURIComponent(KEY) } });
+  }).catch(function () {
+    return self.registration.showNotification('Review Sheet', { body: 'A thread is waiting for you.', tag: 'review-sheet' });
+  }));
+});
+self.addEventListener('notificationclick', function (e) {
+  e.notification.close();
+  var url = (e.notification.data && e.notification.data.url) || '/?t=' + encodeURIComponent(KEY);
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (list) {
+    for (var i = 0; i < list.length; i++) { if ('navigate' in list[i]) return list[i].navigate(url).then(function (c) { return c && c.focus(); }); }
+    return self.clients.openWindow(url);
+  }));
+});
+""".encode()
+
+
 class Hub:
     def __init__(self, token, admin, executor):
         self.token = token
@@ -3132,6 +3279,29 @@ class Hub:
         for t in self.threads.values():
             if t.get("state") == "waiting":
                 t["state"] = "interrupted"   # its session will post it again when it notices
+        self.push_path = hub_dir() / "push.json"
+        self.subs = read_session(self.push_path).get("subs", [])
+
+    def subscribe(self, sub):
+        if not isinstance(sub, dict) or not str(sub.get("endpoint", "")).startswith("https://"):
+            return False
+        with self.lock:
+            self.subs = [s for s in self.subs if s.get("endpoint") != sub["endpoint"]] + [{"endpoint": sub["endpoint"]}]
+            write_session(self.push_path, {"subs": self.subs})
+        return True
+
+    def notify(self):
+        """Wake every subscribed phone or browser. Runs in the background; drops subscriptions that are gone."""
+        def run():
+            if not self.subs:
+                return
+            d, public = vapid_keys()
+            dead = [s["endpoint"] for s in list(self.subs) if send_push(s, d, public) in (404, 410)]
+            if dead:
+                with self.lock:
+                    self.subs = [s for s in self.subs if s["endpoint"] not in dead]
+                    write_session(self.push_path, {"subs": self.subs})
+        threading.Thread(target=run, daemon=True).start()
 
     @staticmethod
     def thread_id(items_file):
@@ -3158,6 +3328,7 @@ class Hub:
                                   for i in spec["items"]])[:12000]
             self.sheets[tid] = sheet
             self.save()
+        self.notify()
         return tid, sheet
 
     def answered(self, sheet, answers):
@@ -3273,6 +3444,12 @@ def run_hub(args, parser):
             man["start_url"] = "/?t=" + token
             h._send(200, "application/manifest+json", json.dumps(man).encode())
             return True
+        if route_.path == "/sw.js":
+            h._send(200, "text/javascript; charset=utf-8", HUB_SW, {"Cache-Control": "no-store", "Service-Worker-Allowed": "/"})
+            return True
+        if route_.path == "/api/push/key":
+            h._send(200, "application/json", json.dumps({"key": vapid_keys()[1]}).encode())
+            return True
         if route_.path == "/api/threads":
             h._send(200, "application/json", json.dumps({"threads": hub.listing(), "now": time.time()}).encode(),
                     {"Cache-Control": "no-store"})
@@ -3301,6 +3478,12 @@ def run_hub(args, parser):
         if route_.path == "/api/snooze":
             ok = hub.snooze(str(data.get("id", "")), data.get("until", 0))
             h._send(400 if ok is None else 200 if ok else 404, "application/json", json.dumps({"ok": bool(ok)}).encode())
+            return True
+        if route_.path == "/api/push/subscribe":
+            ok = hub.subscribe(data.get("subscription"))
+            if ok:
+                hub.notify()   # a first notification confirms it works
+            h._send(200 if ok else 400, "application/json", json.dumps({"ok": ok}).encode())
             return True
         if route_.path == "/api/forget":
             hub.forget(str(data.get("id", "")))

@@ -9,6 +9,7 @@ answers them over HTTP, then checks the inbox, history, snooze and finish.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,10 @@ def main():
         assert status == 200 and b"Open the full link once" in page, "home screen start page missing"
         status, page = get(f"{base}/?t={token}")
         assert status == 200 and b"Waiting for you" in page, "inbox did not render"
+        if shutil.which("node"):   # catch a broken inbox or service worker script before a browser does
+            for js in (re.findall(rb"<script>(.*?)</script>", page, re.S)[-1], get(f"{base}/sw.js?t={token}")[1]):
+                chk = subprocess.run(["node", "-e", "new Function(require('fs').readFileSync(0, 'utf8'))"], input=js, capture_output=True)
+                assert chk.returncode == 0, "hub script has a syntax error: " + chk.stderr.decode()[:300]
         assert get(f"{base}/api/threads")[0] == 403, "thread list served without the key"
         assert get(f"{base}/manifest.webmanifest")[0] == 403, "manifest served without the key"
         man = json.loads(get(f"{base}/manifest.webmanifest?t={token}")[1])
