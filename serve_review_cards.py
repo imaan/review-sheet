@@ -3548,7 +3548,8 @@ class Hub:
             t.update(items_file=str(Path(items_file).resolve()), out=str(Path(out).resolve()),
                      title=spec.get("title", ""), source=sheet.source(), colour=sheet.colour(),
                      round=sheet.round, cards=len(spec["items"]), state="waiting", updated=time.time(),
-                     boot=sheet.boot, snoozed_until=0, session_pid=int(session or 0))
+                     boot=sheet.boot, snoozed_until=0, session_pid=int(session or 0),
+                     own_colour=bool(re.fullmatch(r"#[0-9a-fA-F]{6}", str(spec.get("color") or ""))))
             t["text"] = " ".join([spec.get("title", ""), strip_html(spec.get("recap", ""))] +
                                  [" ".join((i.get("heading", ""), i.get("ask", ""), strip_html(i.get("body", ""))))
                                   for i in spec["items"]])[:12000]
@@ -3660,6 +3661,8 @@ class Hub:
                 row = {k: t.get(k) for k in ("id", "title", "source", "colour", "round", "cards", "state",
                                              "updated", "snoozed_until", "text")}
                 row["text"] = (t.get("text") or "") + " " + (t.get("notes") or "")
+                if t.get("source") and not t.get("own_colour"):
+                    row["colour"] = self.colour_for(t["source"])   # the hub's pick, even before its next round
                 pid = t.get("session_pid") or 0
                 alive = True
                 if pid:
