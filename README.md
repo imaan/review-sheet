@@ -73,7 +73,7 @@ Run several sessions at once and each one sends its own sheet. The hub collects 
 python3 ~/.claude/skills/review-sheet/serve_review_cards.py --install-hub --lan
 ```
 
-This starts the hub now and at every login (macOS). Use `--phone` in place of `--lan` to reach it over Tailscale. Sessions need no changes. When a hub is running, a sheet goes to the hub instead of starting its own server. `--uninstall-hub` stops it.
+This starts the hub now and at every login (macOS). Use `--phone` in place of `--lan` to reach it over Tailscale, and add `--secure` to serve it on Tailscale's private HTTPS address, which a phone home screen app needs for notifications (turn on HTTPS certificates in the Tailscale admin console first). Sessions need no changes. When a hub is running, a sheet goes to the hub instead of starting its own server. `--uninstall-hub` stops it.
 
 ## The Claude app, Codex and other MCP clients
 

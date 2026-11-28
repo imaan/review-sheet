@@ -1656,6 +1656,7 @@ function poll() {
   if (sent) return;
   fetch(withT('/status')).then(function (r) { return r.json(); }).then(function (st) {
     if (st.boot && st.boot !== BOOT_ID) { if (st.finished) showFinished(); else openNextRound(); return; }   /* this round was sent from another device */
+    if (st.submitted && !sent) { showSentElsewhere(); return; }
     for (var id in st.audio) audioState[id] = st.audio[id];
     if (audioState[cardId(idx)] === 'ready' && !player.src) loadAudio(false);
     updateAudioUI();
@@ -1849,6 +1850,21 @@ function send() {
 
 /* After Send, the next round is served at this same address. Watch for a new server and open it. */
 var waitStarted = 0, waitTimer = null, waitBusy = false;
+/* This round was already sent, from another tab or device. Lock it and wait for the next round. */
+function showSentElsewhere() {
+  sent = true;
+  player.pause(); stopSpeech(); closeEditPanel();
+  document.getElementById('main').innerHTML =
+    '<div class="done"><div class="tick" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>' +
+    '<h2>Already sent</h2><p class="tally">These cards were answered on another screen.</p>' +
+    '<div class="waiting" role="status"><span class="spinner" aria-hidden="true"></span><span>Claude is working on the next round</span></div></div>';
+  var nav = document.querySelector('header .nav'); if (nav) nav.style.visibility = 'hidden';
+  document.getElementById('progress').textContent = 'Sent';
+  var lg = document.getElementById('legend'); if (lg) lg.remove();
+  var tb = document.getElementById('touchbar'); if (tb) tb.remove();
+  try { localStorage.removeItem(STATE_KEY); } catch (err) {}
+  waitForNextRound();
+}
 function openNextRound() {
   try { sessionStorage.setItem('rs-next-round', '1'); } catch (err) {}
   location.reload();
@@ -2411,7 +2427,7 @@ document.addEventListener('click', function (e) {
   }
 });
 /* Side-by-side threads on a computer. How many fit depends on the window width. */
-var panes = [];
+var panes = [], closing = {};
 try { panes = JSON.parse(localStorage.getItem('rs-hub-panes') || '[]'); } catch (e) {}
 function wide() { return matchMedia('(min-width: 1100px) and (hover: hover)').matches; }
 function maxPanes() { return Math.max(1, Math.min(4, Math.floor((innerWidth - 350) / 380))); }
@@ -2419,6 +2435,13 @@ function savePanes() { try { localStorage.setItem('rs-hub-panes', JSON.stringify
 function drawPanes() {
   var box = document.getElementById('panes');
   panes = panes.filter(function (id) { return threads.length === 0 || threads.some(function (t) { return t.id === id; }); }).slice(-maxPanes());
+  /* A thread that was sent, or is finished, closes a moment later. It comes back under Waiting when the next round arrives. */
+  panes.forEach(function (id) {
+    var t = threads.filter(function (x) { return x.id === id; })[0];
+    if (t && t.state !== 'waiting' && t.state !== 'interrupted' && !closing[id]) {
+      closing[id] = setTimeout(function () { delete closing[id]; panes = panes.filter(function (x) { return x !== id; }); savePanes(); drawPanes(); render(); }, 2500);
+    }
+  });
   document.body.classList.toggle('has-panes', wide() && panes.length > 0);
   Array.prototype.forEach.call(box.children, function (el) { if (panes.indexOf(el.dataset.id) < 0) el.remove(); });
   panes.forEach(function (id) {
@@ -2788,7 +2811,7 @@ class Sheet:
                 locked = [cid for cid in self.pending if cid != "__general"]
             with self.audio_lock:
                 body = {"audio": dict(self.audio_status), "version": self.state["version"],
-                        "pending": locked, "boot": self.boot}
+                        "pending": locked, "boot": self.boot, "submitted": self.submitted}
             if self.finished:
                 body["finished"] = True
             h._send(200, "application/json", json.dumps(body).encode())
@@ -3337,6 +3360,17 @@ def run_hub(args, parser):
     port = server.server_address[1]
     write_session(hub_dir() / "keys.json", {"token": token, "admin": admin, "port": port})
     base_url = f"http://{args.public_host or args.host}:{port}"
+    if args.secure:
+        # Tailscale's private HTTPS (tailscale serve) forwards only to this computer's own address,
+        # so listen there too, then publish the hub at https://<this computer's Tailscale name>/.
+        if args.host not in ("127.0.0.1", "localhost"):
+            local = ThreadingHTTPServer(("127.0.0.1", port), make_handler(cfg))
+            local.daemon_threads = True
+            threading.Thread(target=local.serve_forever, daemon=True).start()
+        # --install-hub sets up `tailscale serve`; it persists, and it cannot be set up from a login item.
+        if args.public_host:
+            base_url = f"https://{args.public_host}"
+            cfg.scheme = "https"
     url = f"{base_url}/?t={token}"
     write_session(hub_dir() / "hub.json", {"host": args.host, "port": port, "admin": admin, "token": token,
                                            "pid": os.getpid(), "url": url, "base": base_url})
@@ -3422,7 +3456,21 @@ def install_hub(args):
         argv += ["--public-host", args.public_host]
     if args.port:
         argv += ["--port", str(args.port)]
-    log = Path.home() / "Library" / "Logs" / "review-sheet-hub.log"
+    if args.secure:
+        argv.append("--secure")
+    log = Path.home()
+    port = args.port or read_session(hub_dir() / "keys.json").get("port")
+    if args.secure and not port:
+        port = 0
+        with socket.socket() as probe:   # choose the port now, so Tailscale can forward to it
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        argv += ["--port", str(port)]
+    if args.secure:
+        ts = shutil.which("tailscale") or "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        res = subprocess.run([ts, "serve", "--bg", f"http://127.0.0.1:{port}"], capture_output=True, text=True, timeout=30)
+        if res.returncode != 0:
+            print("Could not set up Tailscale HTTPS: " + (res.stderr or res.stdout).strip()[:300]) / "Library" / "Logs" / "review-sheet-hub.log"
     import plistlib
     plist.parent.mkdir(parents=True, exist_ok=True)
     with open(plist, "wb") as f:
@@ -3473,6 +3521,8 @@ def main():
     parser.add_argument("--install-hub", action="store_true", help="start the hub now and at every login (macOS)")
     parser.add_argument("--uninstall-hub", action="store_true", help="stop the hub and remove it from login")
     parser.add_argument("--standalone", action="store_true", help="serve this sheet on its own even when a hub is running")
+    parser.add_argument("--secure", action="store_true",
+                        help="with --hub and --phone, also serve the hub on Tailscale's private HTTPS (needed for phone notifications)")
     args = parser.parse_args()
     if args.install_hub:
         install_hub(args)
