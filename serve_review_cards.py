@@ -3793,10 +3793,29 @@ def session_pid():
     return 0
 
 
+def process_cwd(pid):
+    """The working folder of a process (macOS and Linux), or None."""
+    if not pid:
+        return None
+    try:
+        link = Path(f"/proc/{pid}/cwd")
+        if link.exists():
+            return str(link.resolve())
+        out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            if line.startswith("n/"):
+                return line[1:]
+    except Exception:
+        pass
+    return None
+
+
 def post_to_hub(info, args):
     """Client mode: hand this sheet to the running hub and wait for the answers, like a standalone server would."""
-    payload = {"items_file": str(args.items_file.resolve()), "out": str(args.out.resolve()), "cwd": str(Path.cwd()),
-               "session_pid": session_pid()}
+    spid = session_pid()
+    # Name the thread after the folder the agent session works in, not the scratch folder the sheet sits in.
+    payload = {"items_file": str(args.items_file.resolve()), "out": str(args.out.resolve()),
+               "cwd": process_cwd(spid) or str(Path.cwd()), "session_pid": spid}
     before = args.out.stat().st_mtime if args.out.exists() else 0
     res = hub_request(info, "POST", "/api/admin/post", payload, timeout=30)
     if "error" in res:
