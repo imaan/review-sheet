@@ -87,13 +87,22 @@ def main():
         assert "platform clock" in json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"][0]["text"], "a new round lost the searchable answers"
         assert get(f"{turl}/submit?t={token}&b={boot1}", b"{}")[0] == 409, "stale page could submit"
 
-        assert json.loads(get(f"{base}/api/snooze?t={token}", json.dumps({"id": tid, "until": 9e9}).encode())[1])["ok"]
+        import time as _t
+        assert json.loads(get(f"{base}/api/snooze?t={token}", json.dumps({"id": tid, "until": _t.time() + 3600}).encode())[1])["ok"]
+        assert get(f"{base}/api/snooze?t={token}", json.dumps({"id": tid, "until": "soon"}).encode())[0] == 400, "bad snooze accepted"
         assert json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"][0]["snoozed_until"] > 0
 
         p2.kill()
         fin = subprocess.run([sys.executable, SCRIPT, str(items), "--finish"], capture_output=True, text=True, env=env, cwd=work)
         assert "finished" in fin.stdout, fin.stdout + fin.stderr
         assert json.loads(get(f"{turl}/status?t={token}")[1]).get("finished") is True
+        # A restarted hub comes back on the same port, so phones and open pages find it again.
+        hub.kill(); hub.wait()
+        hub2 = subprocess.Popen([sys.executable, SCRIPT, "--hub"], stdout=subprocess.PIPE, text=True, env=env, cwd=work)
+        procs.append(hub2)
+        assert re.search(r"(http://\S+?)/\?t=", hub2.stdout.readline()).group(1) == base, "hub moved to a new port"
+        threads = json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"]
+        assert threads[0]["history"], "history lost across a restart"
         print(f"ok  (files in {work})")
     finally:
         for p in procs:

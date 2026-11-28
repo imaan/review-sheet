@@ -2264,7 +2264,7 @@ var TOKEN = __TOKEN__;
 try { localStorage.setItem('rs-hub-key', TOKEN); } catch (e) {}
 var threads = [], now = Date.now() / 1000, project = '', showSnoozed = false, openMenu = null;
 function q(u) { return u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN); }
-function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 function ago(t) {
   var s = Math.max(0, now - t);
   if (s < 60) return 'now'; if (s < 3600) return Math.round(s / 60) + ' min';
@@ -2292,7 +2292,8 @@ function row(t) {
     : t.state === 'interrupted' ? 'The hub restarted. Its session will send it again.'
     : t.cards + (t.cards === 1 ? ' card' : ' cards') + (t.round ? ', ' + esc(t.round) : '');
   var later = (t.state === 'waiting' && !snoozed) ? '<button class="later" data-later="' + t.id + '" aria-haspopup="true">Later</button>'
-    : snoozed ? '<button class="later" data-wake="' + t.id + '">Bring back</button>' : '';
+    : snoozed ? '<button class="later" data-wake="' + t.id + '">Bring back</button>'
+    : '<button class="later" data-forget="' + t.id + '" title="Remove from the hub">Remove</button>';
   return '<div class="row ' + t.state + '" style="--c:' + esc(t.colour) + '"><a class="open" href="' + q('/t/' + t.id + '/') + '" aria-label="Open ' + esc(t.title) + '"></a>' +
     '<span class="bar" aria-hidden="true"></span><span class="what"><span class="proj">' + esc(t.source || 'thread') + '</span>' +
     '<div class="title">' + esc(t.title) + '</div><span class="meta">' + meta + '</span></span>' +
@@ -2335,6 +2336,11 @@ document.addEventListener('click', function (e) {
   if (!b) return;
   if (b.dataset.project !== undefined) { project = b.dataset.project; render(); return; }
   if (b.dataset.wake) { snooze(b.dataset.wake, 0); return; }
+  if (b.dataset.forget) {
+    fetch(q('/api/forget'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: b.dataset.forget }) })
+      .then(load).catch(function () { setConn(false); });
+    return;
+  }
   if (b.dataset.later) {
     e.preventDefault();
     var d = new Date(), eve = new Date(), morn = new Date();
@@ -2368,7 +2374,7 @@ THREAD_GONE_PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport con
 <script>
 var TOKEN = "__TOKEN__", id = location.pathname.split('/')[2];
 document.getElementById('back').href = '/?t=' + encodeURIComponent(TOKEN);
-function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 var label = { good: 'Good as is', change: 'Change', drop: 'Drop', iterate: 'Keep going' };
 function load() {
   fetch('/api/threads?t=' + encodeURIComponent(TOKEN), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
@@ -2551,6 +2557,7 @@ class Sheet:
         self.pending_lock = threading.Lock()
         self.reload_lock = threading.Lock()
         self.upload_lock = threading.Lock()
+        self.submit_lock = threading.Lock()
         self.audio_files = {}   # id -> Path
         self.pending = {}       # card_id -> requested edit text; "__general" is recorded but never locks a card
         spec, narr = self.load_spec()
@@ -2815,12 +2822,13 @@ class Sheet:
                 return
             h._send(200, "application/json", b'{"ok": true}')
         elif path == "/submit":
-            if self.submitted:
-                h._send(409, "text/plain", b"already sent")
-                return
-            answers = self.clean_answers(data)
-            self.out.write_text(json.dumps(answers, indent=2))
-            self.submitted = True
+            with self.submit_lock:
+                if self.submitted:
+                    h._send(409, "text/plain", b"already sent")
+                    return
+                answers = self.clean_answers(data)
+                self.out.write_text(json.dumps(answers, indent=2))
+                self.submitted = True
             h._send(200, "application/json", b'{"ok": true}')
             if self.on_submit:
                 self.on_submit(self, answers)
@@ -3070,6 +3078,13 @@ class Hub:
         return True
 
     def snooze(self, tid, until):
+        import math
+        try:
+            until = float(until or 0)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(until) or until < 0 or until > time.time() + 366 * 86400:
+            return None
         with self.lock:
             t = self.threads.get(tid)
             if not t:
@@ -3102,11 +3117,12 @@ def run_hub(args, parser):
     resolve_host(args, parser)
     info_old = read_hub_info()
     if info_old:
-        parser.error(f"a hub is already running at {info_old.get('url')}")
+        print(f"A hub is already running at {info_old.get('url')}", flush=True)
+        return   # a clean exit, so a login item does not keep relaunching
     saved = read_session(hub_dir() / "keys.json")
     token = saved.get("token") if len(saved.get("token", "")) >= 16 else secrets.token_urlsafe(18)
     admin = saved.get("admin") if len(saved.get("admin", "")) >= 16 else secrets.token_urlsafe(24)
-    write_session(hub_dir() / "keys.json", {"token": token, "admin": admin})
+    port = args.port or saved.get("port") or 0
     executor = ThreadPoolExecutor(max_workers=3)
     hub = Hub(token, admin, executor)
     cfg = _Cfg(host=args.host, token=token, allowed_hosts=allowed_hosts_for(args.host, args.public_host))
@@ -3164,7 +3180,7 @@ def run_hub(args, parser):
             data = {}
         if route_.path == "/api/snooze":
             ok = hub.snooze(str(data.get("id", "")), data.get("until", 0))
-            h._send(200 if ok else 404, "application/json", json.dumps({"ok": ok}).encode())
+            h._send(400 if ok is None else 200 if ok else 404, "application/json", json.dumps({"ok": bool(ok)}).encode())
             return True
         if route_.path == "/api/forget":
             hub.forget(str(data.get("id", "")))
@@ -3209,9 +3225,20 @@ def run_hub(args, parser):
         return True
 
     cfg.route, cfg.public_get, cfg.hub_get, cfg.hub_post, cfg.hub_admin = route, public_get, hub_get, hub_post, hub_admin
-    server = ThreadingHTTPServer((args.host, args.port or 0), make_handler(cfg))
+    server = None
+    for _ in range(40):   # keep the same port across restarts, so phones and open pages find it again
+        try:
+            server = ThreadingHTTPServer((args.host, port), make_handler(cfg))
+            break
+        except OSError:
+            if not port:
+                raise
+            time.sleep(0.25)
+    if server is None:
+        server = ThreadingHTTPServer((args.host, 0), make_handler(cfg))
     server.daemon_threads = True
     port = server.server_address[1]
+    write_session(hub_dir() / "keys.json", {"token": token, "admin": admin, "port": port})
     base_url = f"http://{args.public_host or args.host}:{port}"
     url = f"{base_url}/?t={token}"
     write_session(hub_dir() / "hub.json", {"host": args.host, "port": port, "admin": admin, "token": token,
@@ -3231,6 +3258,7 @@ def run_hub(args, parser):
 def post_to_hub(info, args):
     """Client mode: hand this sheet to the running hub and wait for the answers, like a standalone server would."""
     payload = {"items_file": str(args.items_file.resolve()), "out": str(args.out.resolve()), "cwd": str(Path.cwd())}
+    before = args.out.stat().st_mtime if args.out.exists() else 0
     res = hub_request(info, "POST", "/api/admin/post", payload, timeout=30)
     if "error" in res:
         raise RuntimeError(res["error"])
@@ -3240,27 +3268,36 @@ def post_to_hub(info, args):
     if args.open:
         open_in_browser(res["url"])
     tid, boot, misses = res["id"], res["boot"], 0
+
+    def answered():
+        return args.out.exists() and args.out.stat().st_mtime > before
+
     while True:
         time.sleep(1.5)
+        if answered():
+            break
         try:
             st = hub_request(info, "POST", "/api/admin/thread", {"id": tid, "boot": boot})
             misses = 0
         except Exception:
             misses += 1
-            if misses % 20 == 1:
-                print("Lost the connection to the hub; waiting for it to come back.", flush=True)
             new = read_hub_info()
             if new:
                 info = new
+            elif misses >= 40:   # about a minute with no hub at all
+                sys.exit("The Review Sheet hub stopped and did not come back. Run the same command again to serve "
+                         "the sheet on its own.")
+            if misses % 20 == 1:
+                print("Lost the connection to the hub; waiting for it to come back.", flush=True)
             continue
         if st.get("submitted"):
             break
-        if st.get("boot") != boot:
-            if args.out.exists() and args.out.stat().st_mtime > time.time() - 5:
-                break
-            # The hub restarted, or the sheet was replaced; post it again so the user still sees it.
+        if st.get("boot") is None:
+            # The hub restarted and lost the sheet; post it again so the user still sees it.
             res = hub_request(info, "POST", "/api/admin/post", payload, timeout=30)
             boot = res["boot"]
+        elif st.get("boot") != boot:
+            sys.exit("Another run of this sheet replaced this one; that run will collect the answers.")
     print(f"Comments written to {args.out}", flush=True)
 
 
@@ -3276,6 +3313,12 @@ def install_hub(args):
         argv.append("--lan")
     if args.phone:
         argv.append("--phone")
+    if not (args.lan or args.phone) and args.host != "127.0.0.1":
+        argv += ["--host", args.host]
+    if args.public_host:
+        argv += ["--public-host", args.public_host]
+    if args.port:
+        argv += ["--port", str(args.port)]
     log = Path.home() / "Library" / "Logs" / "review-sheet-hub.log"
     import plistlib
     plist.parent.mkdir(parents=True, exist_ok=True)
@@ -3284,11 +3327,16 @@ def install_hub(args):
                        "KeepAlive": {"SuccessfulExit": False}, "StandardOutPath": str(log),
                        "StandardErrorPath": str(log), "EnvironmentVariables": {"PATH": os.environ.get("PATH", "")}}, f)
     uid = os.getuid()
+    old = read_hub_info()
     subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
+    for _ in range(40):   # wait until the old copy has fully stopped
+        if subprocess.run(["launchctl", "print", f"gui/{uid}/{label}"], capture_output=True).returncode != 0:
+            break
+        time.sleep(0.25)
     subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], check=False)
     for _ in range(40):
         info = read_hub_info()
-        if info:
+        if info and (not old or info.get("pid") != old.get("pid")):
             print(f"The hub is running and starts at every login. Open it at {info['url']}")
             return
         time.sleep(0.25)
