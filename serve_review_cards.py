@@ -672,13 +672,15 @@ main {
 .card.audio-failed .audiorow .time { display: none; }
 /* No recorded narration: the browser's own voice reads the card instead. */
 .speech .card.audio-failed .audiorow button.play,
+.speech .card.audio-failed .audiorow button.autoplay,
 .speech .card.audio-failed .audiorow .ratebox { display: inline-flex; }
 .speech .card.audio-failed .audiorow .ratebox button { display: inline-flex; }
 .speech .card.audio-failed .audiorow .failed { display: none; }
 .card.audio-ready .audiorow .gen, .card.audio-ready .audiorow .failed { display: none; }
 .card.audio-pending .audiorow .failed { display: none; }
 .card.audio-failed .audiorow .gen { display: none; }
-.verdicts { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.verdicts { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
+.verdicts .vhint { flex-basis: 100%; contain: inline-size; font-size: 13.5px; color: var(--muted); min-height: 1.4em; margin-top: 2px; }
 .verdicts label {
   border: 1px solid var(--border); border-radius: 999px; padding: 5px 14px;
   cursor: pointer; font-size: 14px; color: var(--muted); user-select: none;
@@ -688,7 +690,7 @@ main {
 .verdicts input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
 .verdicts label:has(input:checked) { border-color: var(--accent); color: #fff; background: var(--accent); }
 .verdicts label.v-good:has(input:checked) { border-color: var(--good); color: #fff; background: var(--good); }
-.verdicts label.v-iter:has(input:checked) { border-color: var(--iter); color: #fff; background: var(--iter); }
+.verdicts label.v-iter:has(input:checked) { border-color: var(--iter); color: var(--iter); background: #e7f3f3; }
 .verdicts label.v-drop:has(input:checked) { border-color: var(--drop); color: #fff; background: var(--drop); }
 textarea:disabled { opacity: 0.45; cursor: not-allowed; }
 textarea {
@@ -759,6 +761,38 @@ footer .k {
 }
 footer .k-note { color: #0E7C86; margin-left: 6px; }
 footer#legend { display: none; }
+/* Title card: the first thing a reader sees, distinct from the cards that follow. */
+.card[data-kind="intro"] .card-frame { padding-top: 34px; }
+.card[data-kind="intro"] .eyebrow { font-size: 13px; color: var(--muted); letter-spacing: .02em; margin-bottom: 10px; }
+.card[data-kind="intro"] .eyebrow:empty { display: none; }
+.card[data-kind="intro"] .eyebrow b { font-weight: var(--fw-semibold); color: var(--fg); }
+.card[data-kind="intro"] h2 { font-size: 30px; line-height: 1.2; letter-spacing: -.01em; text-wrap: balance; margin-bottom: 14px; }
+.card[data-kind="intro"] .meta { font-size: 14px; color: var(--muted); margin: 4px 0 18px; font-variant-numeric: tabular-nums; }
+.howto { list-style: none; margin: 0 0 8px; padding: 14px 16px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; display: grid; gap: 8px; font-size: 15px; }
+.howto li { display: grid; grid-template-columns: 22px 1fr; gap: 8px; align-items: start; }
+.howto li span { width: 22px; height: 22px; border-radius: 50%; background: var(--card); border: 1px solid var(--border); font-size: 12px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 1px; }
+.card[data-kind="intro"] .card-tools { display: flex; align-items: center; gap: 12px; }
+.card[data-kind="intro"] .card-tools .audiorow { margin-bottom: 0; flex: 1; min-width: 0; }
+.card-tools .startrow { display: flex; justify-content: flex-end; margin-left: auto; }
+.card-tools .start { background: var(--accent); color: #fff; border: 0; border-radius: 8px; font: inherit; font-size: 16px; min-height: 44px; padding: 0 28px; cursor: pointer; transition-property: transform, background-color; transition-duration: .15s; }
+.touch .card-tools .startrow { display: none; }
+/* Auto-play switch in the audio row. */
+.audiorow .autoplay { font-size: 13px; color: var(--muted); }
+.audiorow .autoplay[aria-pressed="true"] { color: var(--fg); }
+.audiorow .autoplay i { display: inline-block; width: 22px; height: 13px; border-radius: 7px; background: #cfccc6; position: relative; vertical-align: -2px; margin-right: 6px; transition: background-color .15s; }
+.audiorow .autoplay i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 9px; height: 9px; border-radius: 50%; background: #fff; transition: transform .15s var(--ease-out); }
+.audiorow .autoplay[aria-pressed="true"] i { background: var(--iter); }
+.audiorow .autoplay[aria-pressed="true"] i::after { transform: translateX(9px); }
+/* Waiting for the next round, and the finished state. */
+.done .spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #d5e9ea; border-top-color: var(--iter); animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .done .spinner { animation: pulse 1.6s ease-in-out infinite; } }
+.done .tick.rest { background: var(--fg); }
+/* Computers: a card is as tall as its content, not the whole window. */
+@media (min-width: 641px) {
+  html:not(.touch) .card-frame { flex: 0 1 auto; }
+  html:not(.touch) .card-scroll { flex: 0 1 auto; }
+}
 html.keys-on footer#legend { display: flex; }
 #keysbtn[aria-pressed="true"] { color: var(--fg); background: var(--bg); }
 .touch #keysbtn { display: none; }
@@ -770,6 +804,10 @@ html.keys-on footer#legend { display: flex; }
 .done .waiting i { width: 8px; height: 8px; border-radius: 50%; background: var(--iter); animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .done .waiting i { animation: none; } }
+@media (max-width: 640px), (hover: none) and (pointer: coarse) {
+  .verdicts { display: grid; grid-template-columns: 1fr 1fr; }
+  .verdicts .vhint { grid-column: 1 / -1; }
+}
 #phonedlg { border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px 18px; max-width: 340px; width: calc(100% - 32px); background: var(--card); color: var(--fg); box-shadow: 0 20px 50px rgba(32,36,42,.18); text-align: center; }
 #phonedlg::backdrop { background: rgba(26,26,26,.28); }
 #phonedlg h3 { margin: 0 0 4px; font-size: 18px; font-weight: var(--fw-semibold); }
@@ -981,7 +1019,7 @@ $cards_html
   <span class="lg-audio"><span class="k">s</span>ahead 5s</span>
   <span class="lg-audio"><span class="k">, .</span>slower / faster</span>
   <span><span class="k">&#8592;&#8594;</span><span class="k">j k</span>cards</span>
-  <span class="lg-verdict"><span class="k">g</span>good <span class="k">c</span>change <span class="k">d</span>drop <span class="k-note">no press = iterate</span></span>
+  <span class="lg-verdict"><span class="k">g</span>good <span class="k">c</span>change <span class="k">d</span>drop <span class="k-note">same key again = keep going</span></span>
   <span class="lg-notes"><span class="k">n</span>notes</span>
   <span><span class="k">e</span>request edit</span>
   <span class="lg-notes"><span class="k">esc</span>leave notes</span>
@@ -1085,7 +1123,15 @@ function speakCard() {
   updateAudioUI();
 }
 
+var AUTOPLAY = true;
+try { AUTOPLAY = localStorage.getItem('rs-autoplay') !== '0'; } catch (err) {}
+function syncAutoplay() {
+  Array.prototype.forEach.call(document.querySelectorAll('.audiorow .autoplay'), function (b) {
+    b.setAttribute('aria-pressed', AUTOPLAY ? 'true' : 'false');
+  });
+}
 function loadAudio(autoplay) {
+  autoplay = autoplay && AUTOPLAY;
   player.pause();
   player.removeAttribute('src');
   stopSpeech();
@@ -1560,12 +1606,18 @@ function setVerdict(value) {
   if (card.getAttribute('data-kind') !== 'item') return;
   var input = card.querySelector('input[value="' + value + '"]');
   if (!input) return;
-  if (input.checked) input.checked = false;
+  if (input.checked && value !== 'iterate') card.querySelector('input[value="iterate"]').checked = true;
   else input.checked = true;
   syncNotes();
   saveState();
 }
 
+var VERDICT_HINTS = {
+  iterate: 'Claude keeps developing this next round.',
+  good: 'Done. Claude leaves it exactly as it is.',
+  change: 'Claude keeps the idea but makes it very different.',
+  drop: 'Claude removes it.'
+};
 function syncNotes() {
   cards.forEach(function (c) {
     if (c.getAttribute('data-kind') !== 'item') return;
@@ -1574,6 +1626,9 @@ function syncNotes() {
     if (!ta) return;
     var good = c.querySelector('input[value="good"]:checked');
     ta.disabled = !!good;
+    var picked = c.querySelector('.verdicts input:checked');
+    var hint = c.querySelector('.vhint');
+    if (hint) hint.textContent = VERDICT_HINTS[picked ? picked.value : 'iterate'] || '';
     var box = c.querySelector('.attach');
     if (box) {
       box.classList.toggle('off', !!good);
@@ -1593,7 +1648,7 @@ var sent = false;
 function poll() {
   if (sent) return;
   fetch(withT('/status')).then(function (r) { return r.json(); }).then(function (st) {
-    if (st.boot && st.boot !== BOOT_ID) { openNextRound(); return; }   /* this round was sent from another device */
+    if (st.boot && st.boot !== BOOT_ID) { if (st.finished) showFinished(); else openNextRound(); return; }   /* this round was sent from another device */
     for (var id in st.audio) audioState[id] = st.audio[id];
     if (audioState[cardId(idx)] === 'ready' && !player.src) loadAudio(false);
     updateAudioUI();
@@ -1746,7 +1801,7 @@ function send() {
     document.getElementById('main').innerHTML =
       '<div class="done"><div class="tick" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>' +
       '<h2>Sent to Claude</h2><p class="tally"></p>' +
-      '<div class="waiting" role="status"><i aria-hidden="true"></i><span>Claude is working on the next round</span></div>' +
+      '<div class="waiting" role="status"><span class="spinner" aria-hidden="true"></span><span>Claude is working on the next round</span></div>' +
       '<p class="next">Keep this page open and the next round appears here by itself. If Claude has finished, you can close it.</p></div>';
     sent = true;
     if (typeof window.onReviewSent === 'function') window.onReviewSent(payload);
@@ -1792,7 +1847,7 @@ function openNextRound() {
   location.reload();
 }
 function waitForNextRound() {
-  if (waitBusy) return;
+  if (waitBusy || finished) return;
   if (!waitStarted) waitStarted = Date.now();
   clearTimeout(waitTimer);
   waitBusy = true;
@@ -1802,6 +1857,7 @@ function waitForNextRound() {
     if (!r.ok) throw new Error('not yet');
     return r.json();
   }).then(function (st) {
+    if (st.finished) { showFinished(); return; }
     if (st.boot && st.boot !== BOOT_ID) { openNextRound(); return; }
     throw new Error('same round');
   }).catch(function () {
@@ -1811,7 +1867,7 @@ function waitForNextRound() {
       next.setAttribute('data-long', '1');
       next.textContent = 'Still waiting. If Claude has finished, you can close this page. If it gave you a new link, open that instead.';
     }
-    waitTimer = setTimeout(waitForNextRound, waited > 30 * 60 * 1000 ? 15000 : 2500);
+    if (!finished) waitTimer = setTimeout(waitForNextRound, waited > 30 * 60 * 1000 ? 15000 : 2500);
   }).then(function () { clearTimeout(giveUp); waitBusy = false; });
 }
 document.addEventListener('visibilitychange', function () {
@@ -1822,6 +1878,37 @@ document.addEventListener('visibilitychange', function () {
   try { arrived = sessionStorage.getItem('rs-next-round') === '1'; sessionStorage.removeItem('rs-next-round'); } catch (err) {}
   if (arrived) { alertSoft('The next round is here.'); ding(); }
 })();
+
+document.getElementById('main').addEventListener('click', function (e) {
+  var b = e.target.closest ? e.target.closest('.audiorow .autoplay') : null;
+  if (b) {
+    AUTOPLAY = !AUTOPLAY;
+    try { localStorage.setItem('rs-autoplay', AUTOPLAY ? '1' : '0'); } catch (err) {}
+    syncAutoplay();
+    return;
+  }
+  if (e.target.closest && e.target.closest('.card-tools .start')) { gestured = true; show(idx + 1, true); }
+});
+syncAutoplay();
+syncNotes();
+
+/* Claude ran --finish: there is no next round. */
+var finished = false;
+function showFinished() {
+  sent = true; finished = true;
+  clearTimeout(waitTimer);
+  player.pause(); stopSpeech();
+  closeEditPanel();
+  document.getElementById('main').innerHTML =
+    '<div class="done"><div class="tick rest" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>' +
+    '<h2>That’s everything</h2><p class="next">Claude has finished this review. You can close this page.</p></div>';
+  var pb = document.getElementById('pbar'); if (pb) pb.querySelector('b').style.width = '100%';
+  var nav = document.querySelector('header .nav'); if (nav) nav.style.visibility = 'hidden';
+  document.getElementById('progress').textContent = 'Finished';
+  var lg = document.getElementById('legend'); if (lg) lg.remove();
+  var tb = document.getElementById('touchbar'); if (tb) tb.remove();
+  try { localStorage.removeItem(STATE_KEY); } catch (err) {}
+}
 
 /* Keyboard shortcuts: hidden by default so a first-time reader sees only the card. */
 function toggleKeys(force) {
@@ -1922,9 +2009,9 @@ document.getElementById('main').addEventListener('click', function (e) {
   var label = e.target.closest ? e.target.closest('.verdicts label') : null;
   if (!label) return;
   var input = label.querySelector('input');
-  if (input && input.checked) {
+  if (input && input.checked && input.value !== 'iterate') {
     e.preventDefault();
-    input.checked = false;
+    label.parentNode.querySelector('input[value="iterate"]').checked = true;
     syncNotes(); saveState();
   }
 });
@@ -1974,6 +2061,7 @@ AUDIO_ROW = """<div class="audiorow">
 <button class="back" type="button" aria-label="Back 5 seconds" title="Back 5 seconds (a)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3V1L4.5 3.75 8 6.5V4.5a4 4 0 1 1-4 4H2.5A5.5 5.5 0 1 0 8 3z"/></svg>5</button>
 <button class="fwd" type="button" aria-label="Ahead 5 seconds" title="Ahead 5 seconds (s)">5<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3V1l3.5 2.75L8 6.5V4.5a4 4 0 1 0 4 4h1.5A5.5 5.5 0 1 1 8 3z"/></svg></button>
 <span class="scrub"><span class="track" aria-hidden="true"><i><b></b></i></span><span class="time">0:00 / 0:00</span></span>
+<button class="autoplay" type="button" aria-pressed="true" title="Play each card as you reach it"><i aria-hidden="true"></i>Auto-play</button>
 <span class="ratebox"><button class="slower" type="button" aria-label="Slower" title="Slower (comma)">&#8722;</button><span class="rate">1x</span><button class="faster" type="button" aria-label="Faster" title="Faster (full stop)">+</button></span>
 <span class="gen">Generating audio&#8230;</span>
 <span class="failed">Audio unavailable for this card</span>
@@ -1987,11 +2075,19 @@ ATTACH_HTML = ('<div class="attach" data-key="__KEY__"><div class="thumbs"></div
 INTRO_CARD_TEMPLATE = """<section class="card" data-id="__intro" data-kind="intro">
 <div class="card-frame">
 <div class="card-scroll">
+<div class="eyebrow">{eyebrow}</div>
 <h2>{title}</h2>
 <div class="body">{intro}</div>
+<div class="meta">{meta}</div>
+<ol class="howto">
+<li><span>1</span>Each card is one point, read aloud. Swipe or press Next to move on.</li>
+<li><span>2</span>Keep going is already picked. Choose something else only if you want to, and add a note or a photo if it helps.</li>
+<li><span>3</span>Press Send on the last card. Claude gets your answers straight away.</li>
+</ol>
 </div>
 <div class="card-tools">
 {audio_row}
+<div class="startrow"><button class="start" type="button">Start</button></div>
 </div>
 </div>
 </section>
@@ -2007,10 +2103,12 @@ ITEM_CARD_TEMPLATE = """<section class="card" data-id="{id}" data-kind="item">
 </div>
 <div class="card-tools">
 {audio_row}
-<div class="verdicts">
-<label class="v-good" title="Done; notes close"><input type="radio" name="verdict-{id}" value="good">Good as is</label>
-<label title="Keep it, but fundamentally different"><input type="radio" name="verdict-{id}" value="change">Change</label>
-<label class="v-drop" title="This goes"><input type="radio" name="verdict-{id}" value="drop">Drop</label>
+<div class="verdicts" role="radiogroup" aria-label="Your answer">
+<label class="v-iter"><input type="radio" name="verdict-{id}" value="iterate" checked>Keep going</label>
+<label class="v-good"><input type="radio" name="verdict-{id}" value="good">Good as is</label>
+<label><input type="radio" name="verdict-{id}" value="change">Change</label>
+<label class="v-drop"><input type="radio" name="verdict-{id}" value="drop">Drop</label>
+<div class="vhint" aria-live="polite"></div>
 </div>
 <textarea id="comment-{id}" placeholder="Your reaction (n to focus, esc to leave)" data-touch-placeholder="Your reaction"></textarea>
 {attach_html}
@@ -2048,12 +2146,23 @@ def script_json(value):
     return json.dumps(value).replace("</", "<\\/")
 
 
+SHEET_LABEL = {"source": "", "round": ""}   # shown on the title card so the reader knows which thread this is
+
+
 def build_page(spec, has_intro, narr=None):
     cards_html = []
     if has_intro:
+        n = len(spec["items"])
+        words = sum(len(t.split()) for t in (narr or {}).values())
+        minutes = max(1, round(words / 150 + n * 0.3))
+        parts = [f"<b>{html.escape(SHEET_LABEL['source'])}</b>"] if SHEET_LABEL["source"] else []
+        if SHEET_LABEL["round"]:
+            parts.append(html.escape(SHEET_LABEL["round"]))
         cards_html.append(INTRO_CARD_TEMPLATE.format(
+            eyebrow=" &middot; ".join(parts),
             title=html.escape(spec["title"]),
             intro=spec.get("intro", ""),
+            meta=f"{n} {'card' if n == 1 else 'cards'} &middot; about {minutes} {'minute' if minutes == 1 else 'minutes'}",
             audio_row=AUDIO_ROW,
         ))
     for item in spec["items"]:
@@ -2081,10 +2190,80 @@ def build_page(spec, has_intro, narr=None):
     )
 
 
+def session_file(items_file):
+    return session_dir() / (
+        "session-" + hashlib.sha256(str(items_file.resolve()).encode()).hexdigest()[:16] + ".json"
+    )
+
+
+def serve_finished(args):
+    """Answer at this sheet's usual link that the review is over, so a waiting page says so.
+
+    Uses the address the sheet was opened on, so the flags do not need to match. Keeps answering
+    while any page is still asking, and exits three minutes after the last one, or after fifteen."""
+    session = read_session(session_file(args.items_file))
+    token, port, host = session.get("token"), session.get("port"), session.get("host")
+    if not token or not isinstance(port, int) or not host:
+        print("No open review at this link; nothing to tell.", flush=True)
+        return
+    started, seen = time.time(), []
+
+    class FinishedHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            from urllib.parse import urlparse, parse_qs
+            route = urlparse(self.path)
+            supplied = (parse_qs(route.query).get("t") or [""])[0]
+            if not secrets.compare_digest(supplied, token):
+                self.send_response(403); self.end_headers(); return
+            if route.path == "/status":
+                body = json.dumps({"boot": BOOT_ID, "finished": True}).encode()
+                ctype = "application/json"
+                seen.append(time.time())
+            else:
+                body = FINISHED_PAGE
+                ctype = "text/html; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server = None
+    for _ in range(20):
+        try:
+            server = ThreadingHTTPServer((host, port), FinishedHandler)
+            break
+        except OSError:
+            time.sleep(0.25)
+    if server is None:
+        print(f"Could not reopen {host}:{port} (taken, or this computer's address changed); the open page will keep waiting.", flush=True)
+        return
+    server.timeout = 1
+    print("Told the open page the review is finished.", flush=True)
+    while time.time() - started < 15 * 60 and not (seen and time.time() - seen[-1] > 180):
+        server.handle_request()
+    server.server_close()
+
+
+FINISHED_PAGE = (
+    "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>Review finished</title><body style='font:17px/1.5 -apple-system,system-ui,sans-serif;"
+    "background:#faf9f7;color:#1a1a1a;max-width:34em;margin:15vh auto;padding:0 20px;text-align:center'>"
+    "<h1 style='font-size:24px'>That's everything</h1>"
+    "<p style='color:#6b6b6b'>Claude has finished this review. You can close this page.</p>"
+).encode()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("items_file", type=Path)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, help="where the answers are written when the user presses Send")
+    parser.add_argument("--finish", action="store_true",
+                        help="tell a page left open on this sheet that there are no more rounds, then exit")
     parser.add_argument("--port", type=int, default=0, help="0 = pick a free port")
     parser.add_argument("--open", action="store_true", help="open the browser")
     parser.add_argument("--host", default="127.0.0.1", help="address to listen on, e.g. the Tailscale IP so a phone can open the sheet")
@@ -2094,6 +2273,9 @@ def main():
     parser.add_argument("--phone", action="store_true",
                         help="listen on this Mac's Tailscale address and print its Tailscale name, so one link works on the Mac and the phone")
     args = parser.parse_args()
+    if args.finish:
+        serve_finished(args)
+        return
     if args.phone:
         found = tailscale_address()
         if not found:
@@ -2105,15 +2287,19 @@ def main():
         if not ip:
             parser.error("--lan needs a network connection; no local address found")
         args.host = ip
+    if not args.out:
+        parser.error("--out is required")
     attach_dir = args.out.with_name(args.out.stem + ".attachments")
 
     def load_spec():
         spec = json.loads(args.items_file.read_text())
+        cwd = Path.cwd()
+        SHEET_LABEL["source"] = str(spec.get("source") or ("" if cwd == Path.home() else cwd.name))
         intro_text = strip_html(spec.get("intro", ""))
-        has_intro = bool(intro_text)
+        has_intro = True   # every sheet opens on a title card
         narr = {}
         if has_intro:
-            narr["__intro"] = spec["title"].strip().rstrip(".") + ". " + intro_text
+            narr["__intro"] = (spec["title"].strip().rstrip(".") + ". " + intro_text).strip()
         for item in spec["items"]:
             narr[item["id"]] = narration_for(item)
         narr["__summary"] = (
@@ -2122,14 +2308,14 @@ def main():
         return spec, has_intro, narr
 
     spec, has_intro, narrations = load_spec()
+    m = re.search(r"round[-_ ]?(\d+)", args.out.stem, re.I)
+    SHEET_LABEL["round"] = f"Round {m.group(1)}" if m else ""
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     # Every round of one sheet reuses the same port and key, so the link never changes and a page
     # left open after Send can load the next round by itself.
     global TOKEN
-    session_path = session_dir() / (
-        "session-" + hashlib.sha256(str(args.items_file.resolve()).encode()).hexdigest()[:16] + ".json"
-    )
+    session_path = session_file(args.items_file)
     session = read_session(session_path)
     if time.time() - session.get("created", 0) < SESSION_KEY_LIFETIME and len(session.get("token", "")) >= 16:
         TOKEN = session["token"]

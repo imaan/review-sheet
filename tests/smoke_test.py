@@ -9,6 +9,7 @@ edit request, submits answers and checks what lands on disk.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,11 @@ def main():
         assert status == 200 and b"Morning commute film" in page, "page did not render"
         assert b"$" + b"narr_json" not in page, "template left a placeholder"
         assert TOKEN.encode() in page
+        if shutil.which("node"):   # catch a broken page script before a browser does
+            js = re.findall(rb"<script>(.*?)</script>", page, re.S)[-1]
+            check = subprocess.run(["node", "-e", "new Function(require('fs').readFileSync(0, 'utf8'))"],
+                                   input=js, capture_output=True)
+            assert check.returncode == 0, "page script has a syntax error: " + check.stderr.decode()[:300]
 
         assert status_of(base, token=False) == 403, "page served without the token"
         assert status_of(base + "status", token=False) == 403, "status served without the token"
@@ -122,6 +128,13 @@ def main():
         boot2 = json.loads(call(base + "status")[1])["boot"]
         assert boot2 != boot1
         assert status_of(base + "submit", json.dumps(answers).encode()) == 409, "stale page could submit to the next round"
+
+        # When Claude is done, --finish tells the waiting page at the same link.
+        proc2.kill(); proc2.wait()
+        proc2 = subprocess.Popen([sys.executable, str(ROOT / "serve_review_cards.py"), str(items), "--finish"],
+                                 stdout=subprocess.PIPE, text=True, env=env)
+        assert "finished" in proc2.stdout.readline()
+        assert json.loads(call(base + "status")[1]).get("finished") is True, "finish not announced"
         print(f"ok  (files in {work})")
     finally:
         for p in (proc, proc2):

@@ -22,7 +22,7 @@ Two variants with the same input and output files:
 
 ## The round loop
 
-1. Write the items JSON in a scratch folder. Each item has `id`, `heading`, `body` (HTML) and an optional `ask` (one short question). Every question you want answered goes in an `ask`, never in chat.
+1. Write the items JSON in a scratch folder. It has a `title`, an optional `intro` (HTML) and `items`. Each item has `id`, `heading`, `body` (HTML) and an optional `ask` (one short question). Every question you want answered goes in an `ask`, never in chat. The sheet opens on a title card showing the title, the intro, how many cards there are, roughly how long they take and a short how-to. It also names the thread, taken from the folder you launched in, or from an optional `source` field, plus the round number from the `--out` name (round2.json shows Round 2). The user may have several sessions sending sheets, so set `source` when the folder name would not tell them which one this is.
 2. Launch the server as the foreground command of its own background task.
    `python3 ~/.claude/skills/review-sheet/serve_review_cards.py items.json --out round1.json --open`
    If the user reads on a phone (their instructions may say so), add `--lan` so a phone on the same Wi-Fi can open it, or `--phone` if they use Tailscale (it works away from home too, and prints the Tailscale name so one link opens on both). Give the user the full printed link, including the `?t=` key, because the page refuses to open without it. `--host` and `--public-host` cover other setups. On a computer the page also has a Phone button that shows a QR code for the same link.
@@ -32,12 +32,13 @@ Two variants with the same input and output files:
 5. While the sheet is open, change it by editing the same items JSON file. The page reloads the content within two seconds and plays a soft ding. Verdicts, notes, attachments, the current card and playing audio all survive, and only cards whose text changed get new narration. Adding or removing cards does one clean page reload with everything restored.
 6. The server exits when the user presses Send. Read the out file. Each item has a `verdict` (`good`, `iterate`, `change` or `drop`) and a `comment`, and there is a `general` comment. An item may carry `attachments` and the file may carry `general_attachments`, both lists of absolute file paths stored in `<out stem>.attachments/`. Open every attachment before acting on its comment, because the photo or file is usually the point.
 7. Act on every comment, using what each verdict means.
-   - `iterate` is the default. A card the user did not touch sends as iterate, which means the card stands and you should develop it further next round.
+   - `iterate` is the default, shown to the user as Keep going and already selected. It means the card stands and you should develop it further next round.
    - `good` means done. Nothing more is wanted, and the notes box is disabled for it.
    - `change` means the item stays but needs to be fundamentally different.
    - `drop` means it goes.
 8. Later rounds show only what changed. Write the next round's items as just the cards that changed, plus any card a change ripples into. Never serve untouched, already approved cards again. Keep the same items file path and the same flags across rounds and give each round a new `--out` (round2.json, round3.json). The next round then comes back at the same link, and the page the user left open loads it by itself, so say the next round is ready rather than sending a new link (still include the link in case they closed the tab).
 9. When a round comes back all good, fold the approved copy back into whatever the sheet was drafted from, so the two cannot drift apart.
+10. When the review is over (no more rounds), run `python3 ~/.claude/skills/review-sheet/serve_review_cards.py items.json --finish` with the same `--lan` or `--phone` flag, as a background task. The page the user left open stops waiting and says the review is finished. It exits on its own within fifteen minutes.
 
 ## Edit requests during a review
 
@@ -55,7 +56,7 @@ Every card, the last card and the edit panel have an attach button. On a phone i
 
 ## On a phone
 
-Touch devices get large Back and Next buttons (Next becomes Send on the last card) and swiping between cards. Each card scrolls as one column, image grids stack, and the edit panel opens from the bottom of the screen. Progress is saved on every change, so a tab the phone reloads in the background comes back where it was. Adding `?touch=1` to the link forces touch mode for testing on a computer.
+Narration plays as the user reaches each card unless they turn off the Auto-play switch, which the browser remembers. Touch devices get large Back and Next buttons (Next becomes Send on the last card) and swiping between cards. Each card scrolls as one column, image grids stack, and the edit panel opens from the bottom of the screen. Progress is saved on every change, so a tab the phone reloads in the background comes back where it was. Adding `?touch=1` to the link forces touch mode for testing on a computer.
 
 ## Keys on a computer
 
@@ -63,7 +64,7 @@ The list of shortcuts is hidden until the user presses the Keys button or `?`.
 
 - Space plays or pauses. A and S go back or ahead five seconds. Comma and full stop make it slower or faster.
 - Arrows or J and K move between cards. Enter goes to the next card and sends from the last one.
-- G, C and D set good, change or drop. The same key again clears it. There is no key for iterate because it is the default.
+- G, C and D set good, change or drop. The same key again goes back to Keep going, the default.
 - N goes to the notes box and Escape leaves it. Shortcuts do nothing while typing.
 - E opens the edit panel. Cmd+Enter sends the request and Escape closes it.
 
