@@ -1,0 +1,2081 @@
+#!/usr/bin/env python3
+"""Serve an audio-first card review from an items JSON file.
+
+One item fills the screen at a time, with narration audio generated per card.
+Blocks until the reviewer sends, writes their comments to --out as JSON, then
+exits. Run it in the background and read the output file when it exits.
+
+Input and output JSON schemas are identical to serve_review.py:
+
+Items JSON schema:
+{
+  "title": "Sheet title",
+  "intro": "<p>Optional intro HTML</p>",
+  "items": [
+    {"id": "slug", "heading": "Item heading", "body": "<p>Item HTML</p>",
+     "ask": "Optional explicit question for this item"}
+  ]
+}
+
+Output JSON schema:
+{"items": {"slug": {"verdict": "good|iterate|change|drop", "comment": "...",
+                    "attachments": ["/abs/path.jpg"]}},  # unset sends as iterate; attachments only when present
+ "general": "...", "general_attachments": ["/abs/path.jpg"], "submitted": true}
+
+Images the reviewer attaches are stored in <out stem>.attachments/ beside the --out file.
+"""
+import argparse
+import hashlib
+import html
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from string import Template
+
+# --- TTS configuration -------------------------------------------------------
+# Engine probe order on this Mac (2026-08): hyperframes/Kokoro not installed,
+# no Premium/Enhanced `say` voices installed, edge-tts via uvx validated end to
+# end. To swap engines: set TTS_ENGINE to "edge-tts" or "say". edge-tts is
+# free but network-based (list voices: `uvx edge-tts --list-voices`); `say` is
+# fully offline. Rate targets ~1.1x of engine default for focused listening.
+TTS_ENGINE = os.environ.get("REVIEW_SHEET_TTS", "edge-tts")   # edge-tts, say, or browser (no recorded audio)
+EDGE_VOICE = "en-GB-SoniaNeural"   # natural British female; try en-US-AriaNeural
+EDGE_RATE = "+10%"                 # ~1.1x
+SAY_VOICE = "Samantha"             # best stock voice when nothing Enhanced is installed
+SAY_RATE = "195"                   # words/min, ~1.1x of the ~175 default
+EDGE_TIMEOUT = 90                  # seconds per card before falling back to say
+
+CACHE_DIR = Path(tempfile.gettempdir()) / "review-sheet-audio"
+BOOT_ID = secrets.token_hex(6)     # one per server run; keys the page's saved state
+TOKEN = secrets.token_urlsafe(18)  # one per server run; every request from the page must carry it
+MAX_FILES = 300                    # attachments per sheet
+MAX_TOTAL = 1024 * 1024 * 1024     # bytes of attachments per sheet
+MAX_UPLOAD = 50 * 1024 * 1024      # bytes per attached file
+UPLOAD_TYPES = {                   # content type -> extension when the file name has none
+    "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
+    "image/heic": ".heic", "image/heif": ".heif", "application/pdf": ".pdf", "text/plain": ".txt",
+}
+mimetypes.add_type("image/heic", ".heic")
+mimetypes.add_type("image/heif", ".heif")
+mimetypes.add_type("image/webp", ".webp")
+INLINE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif"}
+
+
+def attachment_name(card, original, ctype, existing):
+    """A safe, readable, unique file name: <card>-<original name>.<ext>."""
+    card = re.sub(r"[^A-Za-z0-9_-]+", "-", card).strip("-_")[:40] or "card"
+    orig = Path(original or "")
+    ext = re.sub(r"[^a-z0-9]", "", orig.suffix.lower())[:8]
+    ext = "." + ext if ext else UPLOAD_TYPES.get(ctype, ".bin")
+    if ext == ".jpeg":
+        ext = ".jpg"
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "-", orig.stem).strip("-_")[:40] or "file"
+    name = f"{card}-{stem}{ext}"
+    n = 2
+    while name in existing:
+        name = f"{card}-{stem}-{n}{ext}"
+        n += 1
+    return name
+TAILSCALE_BINS = ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+
+
+def tailscale_address():
+    """Return (ip, dns_name) for this machine on the tailnet, or None."""
+    for exe in TAILSCALE_BINS:
+        path = shutil.which(exe) or (exe if Path(exe).exists() else None)
+        if not path:
+            continue
+        try:
+            out = subprocess.run([path, "status", "--json"], capture_output=True, text=True, timeout=10)
+            me = json.loads(out.stdout)["Self"]
+            ips = [ip for ip in me.get("TailscaleIPs", []) if "." in ip]
+            if ips:
+                return ips[0], (me.get("DNSName") or "").rstrip(".") or ips[0]
+        except Exception:
+            continue
+    return None
+
+
+class _TextExtractor(HTMLParser):
+    """Collect text content, skipping <style>/<script> blocks and any element
+    carrying the no-audio class (evidence blocks: on screen, never narrated)."""
+    SKIP = {"style", "script"}
+    VOID = {"br", "img", "hr", "input", "meta", "link", "source", "wbr"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if self._skip:
+            if tag not in self.VOID:
+                self._skip += 1
+            return
+        cls = dict(attrs).get("class") or ""
+        if tag in self.SKIP or "no-audio" in cls.split():
+            if tag not in self.VOID:
+                self._skip += 1
+            return
+        if tag in {"p", "div", "br", "li", "h1", "h2", "h3", "tr"}:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        if self._skip and tag not in self.VOID:
+            self._skip -= 1
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(data)
+
+
+def strip_html(markup):
+    p = _TextExtractor()
+    p.feed(markup)
+    return re.sub(r"\s+", " ", "".join(p.parts)).strip()
+
+
+def narration_for(item):
+    parts = [item["heading"].strip().rstrip(".") + "."]
+    body = strip_html(item.get("body", ""))
+    if body:
+        parts.append(body)
+    ask = item.get("ask", "").strip()
+    if ask:
+        parts.append("The question: " + ask)
+    return " ".join(parts)
+
+
+BLOCK_RE = re.compile(r"<style\b.*?</style>|<p\b.*?</p>|<div\b.*?</div>|<h\d\b.*?</h\d>", re.S)
+
+
+def _chunks(markup):
+    """Split body HTML into top-level blocks. Assumes the authoring convention:
+    flat top-level <p>/<div> blocks containing only inline elements."""
+    out, pos = [], 0
+    for m in BLOCK_RE.finditer(markup):
+        if m.start() > pos:
+            out.append(markup[pos:m.start()])
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(markup):
+        out.append(markup[pos:])
+    return out
+
+
+def mark_body(new, old):
+    """Wrap blocks that differ from the previous version in a highlight div."""
+    if old == new:
+        return new
+    chunks = _chunks(new)
+    if "".join(chunks) != new:
+        return new  # chunking failed; serve unmarked rather than corrupt
+    old_chunks = set(_chunks(old)) if old else set()
+    parts = []
+    for ch in chunks:
+        if ch in old_chunks or not ch.strip() or ch.lstrip().startswith("<style"):
+            parts.append(ch)
+        else:
+            parts.append('<div class="chg">' + ch + "</div>")
+    return "".join(parts)
+
+
+def mark_spec(spec, prev):
+    """Return a copy of spec with edits since prev highlighted."""
+    marked = json.loads(json.dumps(spec))
+    if not prev:
+        return marked
+    prev_items = {i["id"]: i for i in prev.get("items", [])}
+    if prev.get("intro") and spec.get("intro"):
+        marked["intro"] = mark_body(spec["intro"], prev["intro"])
+    for mi in marked["items"]:
+        pi = prev_items.get(mi["id"])
+        mi["body"] = mark_body(mi["body"], pi["body"] if pi else None)
+        mi["_heading_changed"] = pi is None or pi.get("heading") != mi["heading"]
+        mi["_ask_changed"] = pi is not None and pi.get("ask", "") != mi.get("ask", "")
+    return marked
+
+
+def cache_key(text):
+    raw = "|".join([TTS_ENGINE, EDGE_VOICE, EDGE_RATE, SAY_VOICE, SAY_RATE, text])
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+def _run_edge_tts(text, out_mp3):
+    uvx = shutil.which("uvx")
+    if not uvx:
+        raise RuntimeError("uvx not on PATH")
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
+        tf.write(text)
+        txt_path = tf.name
+    tmp = out_mp3.with_suffix(".part.mp3")
+    try:
+        subprocess.run(
+            [uvx, "edge-tts", "--voice", EDGE_VOICE, "--rate=" + EDGE_RATE,
+             "--file", txt_path, "--write-media", str(tmp)],
+            check=True, capture_output=True, timeout=EDGE_TIMEOUT,
+        )
+        if not tmp.exists() or tmp.stat().st_size < 1000:
+            raise RuntimeError("edge-tts produced no audio")
+        tmp.rename(out_mp3)
+    finally:
+        Path(txt_path).unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
+
+
+def _run_say(text, out_m4a):
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
+        tf.write(text)
+        txt_path = tf.name
+    aiff = out_m4a.with_suffix(".part.aiff")
+    tmp = out_m4a.with_suffix(".part.m4a")
+    try:
+        subprocess.run(
+            ["say", "-v", SAY_VOICE, "-r", SAY_RATE, "-f", txt_path,
+             "-o", str(aiff)],
+            check=True, capture_output=True, timeout=120,
+        )
+        subprocess.run(
+            ["afconvert", "-f", "m4af", "-d", "aac", str(aiff), str(tmp)],
+            check=True, capture_output=True, timeout=60,
+        )
+        if not tmp.exists() or tmp.stat().st_size < 1000:
+            raise RuntimeError("say produced no audio")
+        tmp.rename(out_m4a)
+    finally:
+        Path(txt_path).unlink(missing_ok=True)
+        aiff.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
+
+
+def generate_audio(text):
+    """Return the path of a playable audio file for this narration text."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    key = cache_key(text)
+    for suffix in (".mp3", ".m4a"):
+        cached = CACHE_DIR / (key + suffix)
+        if cached.exists() and cached.stat().st_size > 0:
+            return cached
+    if TTS_ENGINE == "browser":
+        raise RuntimeError("recorded narration turned off; the page uses the browser voice")
+    if TTS_ENGINE == "edge-tts":
+        target = CACHE_DIR / (key + ".mp3")
+        try:
+            _run_edge_tts(text, target)
+            return target
+        except Exception:
+            pass  # network down or uvx missing; fall through to say
+    if not (shutil.which("say") and shutil.which("afconvert")):
+        raise RuntimeError("no narration engine here; the page falls back to the browser voice")
+    target = CACHE_DIR / (key + ".m4a")
+    _run_say(text, target)
+    return target
+
+
+PAGE_TEMPLATE = Template("""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#faf9f7">
+<meta name="color-scheme" content="light">
+<title>$title</title>
+<script>
+/* Touch devices (no hover, coarse pointer) get large buttons and swipe instead of keyboard hints. Set before first paint. */
+/* ?touch=1 forces touch mode, for testing in a desktop browser at phone width. */
+try {
+  if (matchMedia('(hover: none) and (pointer: coarse)').matches || /[?&]touch=1/.test(location.search))
+    document.documentElement.classList.add('touch');
+} catch (err) {}
+</script>
+<style>
+:root {
+  --bg: #faf9f7; --fg: #1a1a1a; --muted: #6b6b6b; --card: #ffffff;
+  --border: #e2e0dc; --accent: #2d5be3; --good: #1e7a46; --drop: #b3382c;
+  --iter: #0E7C86; --focus: #1a1a1a;
+  --fw-normal: 400; --fw-medium: 500; --fw-semibold: 600;
+  --z-popover: 30; --z-backdrop: 39; --z-sheet: 40; --z-toast: 60;
+  --ease-out: cubic-bezier(.2,.8,.2,1);
+}
+/* Forced light mode: review sheets are high-focus execution surfaces. Dark is reserved for long-duration background reading modes. Do not re-add a dark override. */
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  display: flex; flex-direction: column;
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+}
+h2 { text-wrap: balance; }
+button, .verdicts label, .attach .addphoto {
+  transition-property: color, background-color, border-color, transform, opacity;
+  transition-duration: 150ms; transition-timing-function: ease-out;
+}
+button:active:not(:disabled), .verdicts label:active, .attach .addphoto:active { transform: scale(0.96); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.verdicts label:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+header {
+  display: flex; align-items: baseline; gap: 14px;
+  padding: 14px 22px 10px; max-width: 860px; margin: 0 auto; width: 100%;
+}
+header .sheet-title {
+  font-size: 14px; color: var(--muted); flex: 1;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+header .progress { font-size: 14px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#pbar { max-width: 816px; width: calc(100% - 44px); margin: 0 auto 12px; height: 3px; border-radius: 2px; background: var(--border); overflow: hidden; flex-shrink: 0; }
+#pbar b { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 2px; transition: width .3s var(--ease-out); }
+@media (max-width: 640px) { #pbar { width: calc(100% - 20px); margin-bottom: 8px; } }
+@keyframes cardIn { from { opacity: 0; transform: translateX(var(--from, 0)); } to { opacity: 1; transform: none; } }
+.card.enter { animation: cardIn .2s var(--ease-out); }
+.card.enter.from-r { --from: 14px; }
+.card.enter.from-l { --from: -14px; }
+@media (prefers-reduced-motion: reduce) {
+  .card.enter, .done { animation: none; }
+  #pbar b { transition: none; }
+}
+header .nav button {
+  background: none; border: 1px solid var(--border); color: var(--muted);
+  border-radius: 8px; padding: 3px 12px; font: inherit; font-size: 14px;
+  cursor: pointer;
+}
+header .nav button:hover { color: var(--fg); }
+main {
+  flex: 1; min-height: 0; width: 100%; max-width: 860px;
+  margin: 0 auto; padding: 0 22px; display: flex;
+}
+.card { display: none; flex: 1; min-height: 0; flex-direction: column; }
+.card.active { display: flex; }
+.card-frame {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 26px 30px 18px; margin-bottom: 12px;
+}
+.card-scroll { flex: 1; min-height: 0; overflow-y: auto; padding-right: 6px; }
+.card h2 { font-size: 22px; line-height: 1.3; margin: 0 0 12px; }
+.card .body { margin-bottom: 14px; }
+.card .ask { color: var(--accent); font-size: 15px; margin-bottom: 8px; }
+.card-tools { padding-top: 14px; border-top: 1px solid var(--border); }
+.audiorow {
+  display: flex; align-items: center; gap: 10px; margin-bottom: 12px;
+  min-height: 34px;
+}
+.audiorow button {
+  background: none; border: 1px solid var(--border); color: var(--fg);
+  border-radius: 8px; padding: 4px 12px; font: inherit; font-size: 14px;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 34px;
+}
+.audiorow button:hover { border-color: #cfccc6; background: #f4f3f0; }
+.audiorow svg { width: 16px; height: 16px; flex-shrink: 0; fill: currentColor; }
+.audiorow button.play { min-width: 92px; padding-left: 12px; padding-right: 14px; }
+.audiorow button.play .i-pause, .audiorow button.play.playing .i-play { display: none; }
+.audiorow button.play.playing .i-pause { display: block; }
+.audiorow button.play .i-play { margin-left: 2px; }   /* optical centring of the triangle */
+.audiorow .ratebox { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 8px; }
+.audiorow .ratebox button { border: 0; min-width: 34px; padding: 4px 8px; }
+.audiorow .scrub { flex: 1; min-width: 120px; display: flex; align-items: center; gap: 10px; }
+.audiorow .track {
+  flex: 1; min-width: 60px; height: 34px; display: flex; align-items: center; cursor: pointer;
+  touch-action: none;
+}
+.card.audio-pending .audiorow .scrub, .card.audio-failed .audiorow .scrub { display: none; }
+.audiorow .track i { display: block; height: 4px; width: 100%; border-radius: 2px; background: var(--border); overflow: hidden; }
+.audiorow .track b { display: block; height: 100%; width: 0; background: var(--fg); border-radius: 2px; }
+.audiorow .time, .audiorow .rate { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.audiorow .rate { min-width: 38px; text-align: center; }
+.audiorow .gen { font-size: 13px; color: var(--muted); animation: pulse 1.6s ease-in-out infinite; }
+.audiorow .failed { font-size: 13px; color: var(--drop); }
+@keyframes pulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 1; } }
+.card.audio-pending .audiorow button,
+.card.audio-pending .audiorow .time,
+.card.audio-pending .audiorow .ratebox,
+.card.audio-pending .audiorow .track,
+.card.audio-failed .audiorow button,
+.card.audio-failed .audiorow .ratebox,
+.card.audio-failed .audiorow .track,
+.card.audio-failed .audiorow .time { display: none; }
+/* No recorded narration: the browser's own voice reads the card instead. */
+.speech .card.audio-failed .audiorow button.play,
+.speech .card.audio-failed .audiorow .ratebox { display: inline-flex; }
+.speech .card.audio-failed .audiorow .ratebox button { display: inline-flex; }
+.speech .card.audio-failed .audiorow .failed { display: none; }
+.card.audio-ready .audiorow .gen, .card.audio-ready .audiorow .failed { display: none; }
+.card.audio-pending .audiorow .failed { display: none; }
+.card.audio-failed .audiorow .gen { display: none; }
+.verdicts { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.verdicts label {
+  border: 1px solid var(--border); border-radius: 999px; padding: 5px 14px;
+  cursor: pointer; font-size: 14px; color: var(--muted); user-select: none;
+  font-weight: var(--fw-medium); position: relative;
+}
+.verdicts label:hover { color: var(--fg); border-color: #cfccc6; }
+.verdicts input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.verdicts label:has(input:checked) { border-color: var(--accent); color: #fff; background: var(--accent); }
+.verdicts label.v-good:has(input:checked) { border-color: var(--good); color: #fff; background: var(--good); }
+.verdicts label.v-iter:has(input:checked) { border-color: var(--iter); color: #fff; background: var(--iter); }
+.verdicts label.v-drop:has(input:checked) { border-color: var(--drop); color: #fff; background: var(--drop); }
+textarea:disabled { opacity: 0.45; cursor: not-allowed; }
+textarea {
+  width: 100%; min-height: 58px; border: 1px solid var(--border);
+  border-radius: 8px; padding: 10px 12px; background: var(--bg);
+  color: var(--fg); font: inherit; font-size: 15px; resize: vertical;
+}
+textarea:focus { outline: 2px solid var(--focus); outline-offset: 0; border-color: transparent; background: #fff; }
+textarea::placeholder { color: #9a9894; }
+.lookup { text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
+.card .evidence {
+  font-size: 14px; line-height: 1.55; color: #4a4a4a; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin: 12px 0;
+}
+.chg { background: #FFF3C4; box-shadow: -3px 0 0 0 #E0A82E; border-radius: 4px; padding: 3px 8px; margin: 3px -8px; }
+h2.chg, .ask.chg { background: #FFF3C4; border-radius: 4px; padding: 2px 8px; margin-left: -8px; box-shadow: -3px 0 0 0 #E0A82E; }
+.lockbar {
+  display: none; background: #FDECEC; color: #8C2B22; border: 1px solid #E7B3AD;
+  border-radius: 8px; padding: 8px 12px; font-size: 13.5px; margin-bottom: 12px;
+  gap: 10px; align-items: center; justify-content: space-between;
+}
+.card.locked .lockbar { display: flex; }
+.card.locked .card-tools { opacity: 0.45; pointer-events: none; }
+.lockbar button {
+  background: none; border: 1px solid #E7B3AD; border-radius: 6px; padding: 2px 10px;
+  font: inherit; font-size: 12.5px; color: #8C2B22; cursor: pointer; flex-shrink: 0;
+}
+#editpanel {
+  position: fixed; top: 0; right: -380px; width: 350px; height: 100%;
+  background: var(--card); border-left: 1px solid var(--border);
+  box-shadow: -8px 0 30px rgba(32,36,42,.10); padding: 20px 18px; z-index: var(--z-sheet);
+  transition: right .18s ease; display: flex; flex-direction: column; gap: 10px;
+}
+@media (prefers-reduced-motion: reduce) { #editpanel { transition: none; } }
+#editpanel.open { right: 0; }
+#editpanel h3 { margin: 0; font-size: 15px; }
+#editpanel .target { font-size: 12.5px; color: var(--muted); }
+#editpanel textarea { min-height: 110px; }
+#editpanel .row { display: flex; gap: 8px; justify-content: flex-end; }
+#editpanel .row button {
+  border: 1px solid var(--border); background: none; border-radius: 8px;
+  padding: 6px 14px; font: inherit; font-size: 14px; cursor: pointer;
+}
+#editpanel .row button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+#editpanel .hint { font-size: 12px; color: var(--muted); line-height: 1.5; }
+#lookuppop {
+  position: fixed; z-index: var(--z-popover); max-width: 340px; background: var(--card);
+  border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+  font-size: 13px; line-height: 1.55; color: var(--fg);
+  box-shadow: 0 8px 30px rgba(32,36,42,.14); display: none;
+}
+.summary-note { color: var(--muted); font-size: 15px; margin-bottom: 14px; }
+.sendrow { margin-top: 16px; display: flex; justify-content: center; }
+.sendrow button {
+  background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+  padding: 12px 40px; font: inherit; font-size: 16px; cursor: pointer;
+}
+.sendrow button:disabled { opacity: 0.6; cursor: default; }
+footer {
+  border-top: 1px solid var(--border); background: var(--card);
+  padding: 8px 22px; font-size: 12.5px; color: var(--muted);
+  display: flex; flex-wrap: wrap; gap: 6px 16px; justify-content: center;
+}
+footer .k {
+  display: inline-block; border: 1px solid var(--border); border-radius: 5px;
+  padding: 0 6px; font-family: ui-monospace, Menlo, monospace; font-size: 11.5px;
+  margin-right: 4px; min-width: 16px; text-align: center;
+}
+footer .k-note { color: #0E7C86; margin-left: 6px; }
+.done { text-align: center; padding: 72px 20px; flex: 1; animation: cardIn .24s var(--ease-out); }
+.done h2 { font-size: 24px; margin: 18px 0 6px; }
+.done .tally { margin: 0 0 4px; }
+.done .next { color: var(--muted); margin: 0; }
+.done .tick { width: 56px; height: 56px; margin: 0 auto; border-radius: 50%; background: var(--good); display: flex; align-items: center; justify-content: center; }
+.done .tick svg { width: 28px; height: 28px; fill: none; stroke: #fff; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.fallback {
+  border: 1px solid var(--drop); border-radius: 10px; padding: 18px 20px;
+  margin-top: 20px; background: var(--card); overflow-y: auto;
+}
+.fallback pre {
+  overflow-x: auto; background: var(--bg); border-radius: 8px;
+  padding: 12px; font-size: 13px;
+}
+
+/* Attachments: photos and screenshots the reviewer adds to a card, the summary or an edit request. */
+.attach { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.attach .thumbs { display: contents; }
+.attach .addphoto {
+  position: relative; display: inline-flex; align-items: center; gap: 6px;
+  border: 1px dashed #c9c6c0; border-radius: 8px; padding: 6px 12px;
+  font-size: 14px; color: var(--muted); cursor: pointer; user-select: none;
+}
+.attach .addphoto:hover { color: var(--fg); border-color: var(--muted); }
+.attach .addphoto svg { width: 15px; height: 15px; fill: currentColor; flex-shrink: 0; }
+.attach .attachhint { font-size: 12.5px; color: #9a9894; }
+.touch .attach .attachhint { display: none; }
+.thumb a { display: block; width: 100%; height: 100%; border-radius: 7px; overflow: hidden; color: inherit; text-decoration: none; }
+.thumb.file { width: auto; min-width: 112px; max-width: 180px; }
+.thumb.file a, .thumb.file.uploading { display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 6px 10px; }
+.thumb .ext {
+  align-self: flex-start; font-size: 10.5px; font-weight: var(--fw-semibold); letter-spacing: .04em;
+  text-transform: uppercase; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px;
+}
+.thumb .fname {
+  font-size: 12.5px; line-height: 1.3; color: var(--fg); overflow: hidden; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere;
+}
+.dropping .card-frame, #editpanel.dropping { outline: 2px dashed var(--accent); outline-offset: -6px; }
+#toast {
+  position: fixed; left: 50%; transform: translateX(-50%); z-index: var(--z-toast);
+  bottom: calc(90px + env(safe-area-inset-bottom)); max-width: calc(100vw - 32px);
+  background: #2a2a2a; color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 14px;
+  text-align: center; display: none; box-shadow: 0 8px 30px rgba(32,36,42,.2);
+}
+.attach .addphoto input {
+  position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; pointer-events: none;
+}
+.attach.off { opacity: 0.45; pointer-events: none; }
+.thumb {
+  position: relative; width: 64px; height: 64px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg); flex-shrink: 0;
+}
+.thumb img { width: 100%; height: 100%; object-fit: cover; border-radius: 7px; display: block; }
+.thumb.uploading img { opacity: 0.4; }
+.thumb.uploading::after {
+  content: "Uploading"; position: absolute; inset: 0; display: flex; align-items: center;
+  justify-content: center; font-size: 11px; color: var(--fg);
+}
+.thumb.failed { border-color: var(--drop); }
+.thumb .rm {
+  position: absolute; top: -8px; right: -8px; width: 26px; height: 26px; border-radius: 50%;
+  border: 2px solid var(--card); background: #3a3a3a; color: #fff; font-size: 15px; line-height: 1;
+  padding: 0; cursor: pointer; display: flex; align-items: center; justify-content: center;
+}
+.thumb .rm::before { content: ""; position: absolute; inset: -9px; }
+#editbackdrop {
+  display: none; position: fixed; inset: 0; background: rgba(26,26,26,.28); z-index: var(--z-backdrop);
+}
+#touchbar { display: none; }
+header .nav .lbl { display: none; }
+
+/* Wide screens: the attach control sits beside the verdicts so the card keeps its reading space. */
+@media (min-width: 641px) {
+  .card[data-kind="item"] .card-tools { display: grid; grid-template-columns: auto 1fr; column-gap: 16px; align-items: start; }
+  .card[data-kind="item"] .card-tools .audiorow { grid-column: 1 / -1; grid-row: 1; }
+  .card[data-kind="item"] .card-tools .verdicts { grid-column: 1; grid-row: 2; }
+  .card[data-kind="item"] .card-tools .attach { grid-column: 2; grid-row: 2; justify-content: flex-end; margin-top: 0; margin-bottom: 12px; }
+  .card[data-kind="item"] .card-tools textarea { grid-column: 1 / -1; grid-row: 3; }
+  .card[data-kind="item"] .card-tools .attach .attachhint { order: -1; }
+  .card[data-kind="item"] .card-tools .attach .thumbs {
+    display: flex; flex-wrap: wrap; gap: 10px; order: 2; flex-basis: 100%; justify-content: flex-end;
+  }
+  .card[data-kind="item"] .card-tools .attach .thumbs:not(:empty) { margin-top: 6px; }
+}
+
+/* Safe areas (notch, home indicator). env() is 0 on desktop, so these are no-ops there. */
+header {
+  padding-top: max(14px, env(safe-area-inset-top));
+  padding-left: max(22px, env(safe-area-inset-left));
+  padding-right: max(22px, env(safe-area-inset-right));
+}
+@supports (height: 100dvh) { html, body { height: 100dvh; } }
+button, label, a, .lookup { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+
+/* Touch devices: big Back and Next buttons replace the keyboard legend. */
+.touch footer#legend { display: none; }
+.touch #touchbar {
+  display: flex; gap: 10px; background: var(--card); border-top: 1px solid var(--border);
+  padding: 10px max(16px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+.touch #touchbar button {
+  flex: 1; min-height: 48px; border-radius: 10px; border: 1px solid var(--border);
+  background: none; color: var(--fg); font: inherit; font-size: 16px; cursor: pointer;
+}
+.touch #touchbar button.primary { flex: 2; background: var(--accent); border-color: var(--accent); color: #fff; }
+.touch #touchbar button:disabled { opacity: 0.35; }
+.touch header .nav #prev, .touch header .nav #next { display: none; }
+.touch header .nav .lbl { display: inline; }
+.touch header .nav button { min-height: 44px; padding: 0 14px; font-size: 15px; color: var(--fg); }
+.touch textarea { font-size: 16px; }
+.touch .attach .addphoto { min-height: 44px; padding: 8px 14px; font-size: 15px; }
+.touch .thumb { width: 72px; height: 72px; }
+.touch .sendrow { display: none; }   /* the bottom bar carries Send on touch */
+.touch .lockbar button { min-height: 44px; padding: 0 14px; font-size: 14px; }
+
+/* Narrow screens (phones): the whole card scrolls as one column and every control is thumb-sized. */
+@media (max-width: 640px) {
+  header {
+    align-items: center; gap: 10px;
+    padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left));
+  }
+  header .sheet-title { font-size: 13px; }
+  header .progress { font-size: 13px; }
+  header .nav button { min-height: 44px; min-width: 44px; }
+  main { padding: 0 max(10px, env(safe-area-inset-right)) 0 max(10px, env(safe-area-inset-left)); }
+  .card-frame {
+    padding: 18px 16px 16px; border-radius: 10px; margin-bottom: 10px;
+    overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+  }
+  .card-scroll { flex: none; overflow: visible; padding-right: 0; }
+  .card h2 { font-size: 20px; }
+  .card .body div { grid-template-columns: 1fr !important; }
+  .card .body img, .card .body video { max-width: 100%; height: auto; }
+  .card .body table { display: block; overflow-x: auto; }
+  .card .body pre { overflow-x: auto; }
+  .audiorow { flex-wrap: wrap; gap: 6px; }
+  .audiorow button { min-height: 44px; min-width: 44px; padding: 0 10px; font-size: 15px; }
+  .audiorow .play { min-width: 88px; }
+  .audiorow .back, .audiorow .fwd { padding: 0 8px; }
+  .audiorow .ratebox { margin-left: auto; }
+  .audiorow .ratebox button { min-width: 40px; }
+  .audiorow .rate { min-width: 32px; }
+  .audiorow .scrub { order: 10; flex-basis: 100%; }
+  .audiorow .track { height: 32px; }
+  .verdicts label {
+    flex: 1; min-height: 44px; display: flex; align-items: center; justify-content: center;
+    padding: 8px 10px; font-size: 15px; text-align: center;
+  }
+  textarea { font-size: 16px; }
+  .sendrow button { width: 100%; min-height: 50px; }
+  .lockbar { flex-wrap: wrap; }
+  #lookuppop { max-width: calc(100vw - 24px); font-size: 14px; }
+  #editpanel {
+    top: auto; right: 0; left: 0; bottom: 0; width: auto; height: auto; max-height: 85vh;
+    border-left: 0; border-top: 1px solid var(--border); border-radius: 16px 16px 0 0;
+    box-shadow: 0 -8px 30px rgba(32,36,42,.14);
+    padding: 18px max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    transform: translateY(110%); transition: transform .22s cubic-bezier(.2,.8,.2,1);
+    overflow-y: auto;
+  }
+  #editpanel.open { transform: none; }
+  #editpanel h3 { font-size: 17px; }
+  #editpanel .target { font-size: 14px; }
+  #editpanel .row button { flex: 1; min-height: 46px; font-size: 16px; }
+  #editpanel .hint { font-size: 13px; }
+  #editpanel.open ~ #editbackdrop, #editbackdrop.open { display: block; }
+}
+@media (max-width: 640px) {
+  .audiorow .time { font-size: 12px; }
+}
+@media (prefers-reduced-motion: reduce) { #editpanel { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="sheet-title">$title</div>
+  <div class="progress" id="progress"></div>
+  <div class="nav">
+    <button id="editbtn" title="Request an edit (e)">&#9998;<span class="lbl"> Edit</span></button>
+    <button id="prev" title="Previous card">&#8249;</button>
+    <button id="next" title="Next card">&#8250;</button>
+  </div>
+</header>
+<div id="pbar" aria-hidden="true"><b></b></div>
+<main id="main">
+$cards_html
+</main>
+<footer id="legend">
+  <span class="lg-audio"><span class="k">space</span>play / pause</span>
+  <span class="lg-audio"><span class="k">a</span>back 5s</span>
+  <span class="lg-audio"><span class="k">s</span>ahead 5s</span>
+  <span class="lg-audio"><span class="k">, .</span>slower / faster</span>
+  <span><span class="k">&#8592;&#8594;</span><span class="k">j k</span>cards</span>
+  <span class="lg-verdict"><span class="k">g</span>good <span class="k">c</span>change <span class="k">d</span>drop <span class="k-note">no press = iterate</span></span>
+  <span class="lg-notes"><span class="k">n</span>notes</span>
+  <span><span class="k">e</span>request edit</span>
+  <span class="lg-notes"><span class="k">esc</span>leave notes</span>
+  <span><span class="k">enter</span><span id="enterlabel">next card</span></span>
+</footer>
+<nav id="touchbar">
+  <button id="tprev" type="button">Back</button>
+  <button id="tnext" type="button" class="primary">Next</button>
+</nav>
+<script>
+'use strict';
+var TOUCH = document.documentElement.classList.contains('touch');
+var BOOT_ID = $boot_id_json;
+/* Every request carries this run's secret, so other web pages open in the same browser cannot post answers or files. */
+var TOKEN = $token_json;
+function withT(u) { return u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN); }
+var cards = Array.prototype.slice.call(document.querySelectorAll('.card'));
+var ITEM_IDS = $item_ids_json;
+var NARR = $narr_json;
+var ATTACH_TEMPLATE = $attach_json;
+var itemCount = ITEM_IDS.length;
+var idx = 0;
+var audioState = {};
+var player = new Audio();
+var gestured = false;
+var rate = 1;
+var pageVersion = null;
+try { rate = Math.max(0.5, Math.min(2.5, parseFloat(localStorage.getItem('reviewSheetRate')) || 1)); } catch (err) {}
+
+function cardId(i) { return cards[i].getAttribute('data-id'); }
+function cardKind(i) { return cards[i].getAttribute('data-kind'); }
+function active() { return cards[idx]; }
+
+function updateProgress() {
+  var kind = cardKind(idx);
+  var label;
+  if (kind === 'intro') label = 'Overview';
+  else if (kind === 'summary') label = 'Summary';
+  else {
+    var n = 0;
+    for (var i = 0; i <= idx; i++) if (cardKind(i) === 'item') n++;
+    label = 'Card ' + n + ' of ' + itemCount;
+  }
+  document.getElementById('progress').textContent = label;
+  var bar = document.querySelector('#pbar b');
+  if (bar) bar.style.width = (cards.length > 1 ? 100 * idx / (cards.length - 1) : 0) + '%';
+}
+
+function fmt(t) {
+  if (!isFinite(t)) return '0:00';
+  var m = Math.floor(t / 60), s = Math.floor(t % 60);
+  return m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+function updateAudioUI() {
+  cards.forEach(function (c, i) {
+    var id = cardId(i);
+    var st = audioState[id] || 'pending';
+    c.classList.remove('audio-pending', 'audio-ready', 'audio-failed');
+    c.classList.add('audio-' + st);
+  });
+  var row = active().querySelector('.audiorow');
+  if (!row) return;
+  var btn = row.querySelector('.play');
+  var playing = (player.src && !player.paused) || speaking;
+  if (btn) {
+    btn.classList.toggle('playing', !!playing);
+    btn.querySelector('.plabel').textContent = playing ? 'Pause' : 'Play';
+  }
+  var time = row.querySelector('.time');
+  if (time) time.textContent = fmt(player.currentTime) + ' / ' + fmt(player.duration);
+  var fill = row.querySelector('.track b');
+  if (fill) fill.style.width = (isFinite(player.duration) && player.duration > 0
+    ? Math.min(100, 100 * player.currentTime / player.duration) : 0) + '%';
+}
+
+/* Browser voice fallback, for cards whose recorded narration could not be made (no network, no Mac voice). */
+var SPEECH = 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+var speaking = false;
+var currentUtterance = null;
+if (SPEECH) document.documentElement.classList.add('speech');
+function stopSpeech() {
+  currentUtterance = null;
+  if (SPEECH && (speaking || window.speechSynthesis.speaking)) window.speechSynthesis.cancel();
+  speaking = false;
+}
+function speakCard() {
+  var text = NARR[cardId(idx)];
+  if (!SPEECH || !text) return;
+  stopSpeech();
+  var u = new SpeechSynthesisUtterance(text);
+  u.rate = Math.max(0.5, Math.min(2, rate));
+  currentUtterance = u;
+  u.onend = u.onerror = function () {
+    if (currentUtterance !== u) return;   /* an older, cancelled utterance finishing late */
+    speaking = false; updateAudioUI();
+  };
+  speaking = true;
+  window.speechSynthesis.speak(u);
+  updateAudioUI();
+}
+
+function loadAudio(autoplay) {
+  player.pause();
+  player.removeAttribute('src');
+  stopSpeech();
+  var id = cardId(idx);
+  if (audioState[id] === 'ready') {
+    player.src = withT('/audio/' + encodeURIComponent(id));
+    if (autoplay && gestured) player.play().catch(function () {});
+  } else if (audioState[id] === 'failed' && autoplay && gestured) {
+    speakCard();
+  }
+  updateAudioUI();
+}
+
+function updateLegend() {
+  var legend = document.getElementById('legend');
+  if (!legend) return;
+  var card = active();
+  var vis = {
+    'lg-audio': !!card.querySelector('.audiorow'),
+    'lg-verdict': !!card.querySelector('.verdicts'),
+    'lg-notes': !!card.querySelector('textarea')
+  };
+  Object.keys(vis).forEach(function (cls) {
+    Array.prototype.forEach.call(legend.getElementsByClassName(cls), function (el) {
+      el.style.display = vis[cls] ? '' : 'none';
+    });
+  });
+  var enterLabel = document.getElementById('enterlabel');
+  if (enterLabel) enterLabel.textContent = (cardKind(idx) === 'summary') ? 'send everything' : 'next card';
+  var tprev = document.getElementById('tprev'), tnext = document.getElementById('tnext');
+  if (tprev) tprev.disabled = idx === 0;
+  if (tnext) tnext.textContent = (cardKind(idx) === 'summary') ? 'Send to Claude' : 'Next';
+}
+
+function show(i, autoplay) {
+  if (i < 0 || i >= cards.length) return;
+  if (editPanel.classList.contains('open') && i !== idx) closeEditPanel();
+  var prev = idx;
+  idx = i;
+  cards.forEach(function (c, k) { c.classList.toggle('active', k === idx); });
+  var card = active();
+  card.classList.remove('enter', 'from-r', 'from-l');
+  if (i !== prev) {
+    void card.offsetWidth;   /* restart the entrance animation */
+    card.classList.add('enter', i > prev ? 'from-r' : 'from-l');
+  }
+  var frame = active().querySelector('.card-frame');
+  if (frame) frame.scrollTop = 0;
+  saveState();
+  updateProgress();
+  updateLegend();
+  loadAudio(autoplay);
+}
+
+function togglePlay() {
+  var id = cardId(idx);
+  if (audioState[id] === 'failed' && SPEECH) {
+    if (speaking) { stopSpeech(); updateAudioUI(); } else speakCard();
+    return;
+  }
+  if (audioState[id] !== 'ready') return;
+  if (!player.src) { player.src = withT('/audio/' + encodeURIComponent(id)); }
+  if (player.paused) player.play().catch(function () {});
+  else player.pause();
+}
+
+function seek(delta) {
+  if (!player.src || !isFinite(player.duration)) return;
+  player.currentTime = Math.max(0, Math.min(player.duration, player.currentTime + delta));
+  updateAudioUI();
+}
+
+function applyRate() { player.playbackRate = rate; }
+
+function updateRateUI() {
+  var label = (Math.round(rate * 100) / 100) + 'x';
+  Array.prototype.forEach.call(document.querySelectorAll('.audiorow .rate'), function (el) { el.textContent = label; });
+}
+
+function changeRate(delta) {
+  rate = Math.max(0.5, Math.min(2.5, Math.round((rate + delta) * 100) / 100));
+  try { localStorage.setItem('reviewSheetRate', String(rate)); } catch (err) {}
+  applyRate();
+  updateRateUI();
+}
+
+var pendingIds = [];
+var audioCtx = null;
+
+function ding() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    var t = audioCtx.currentTime;
+    [880, 1318.5].forEach(function (f, i) {
+      var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t + i * 0.09);
+      g.gain.exponentialRampToValueAtTime(0.12, t + i * 0.09 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.09 + 0.35);
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(t + i * 0.09); o.stop(t + i * 0.09 + 0.4);
+    });
+  } catch (err) {}
+}
+
+var editPanel = document.createElement('div');
+editPanel.id = 'editpanel';
+editPanel.innerHTML = '<h3>Ask for an edit</h3><div class="target"></div>' +
+  '<textarea id="editreq" placeholder="What should change? Plain words, like a text message."></textarea>' +
+  ATTACH_HTML('__edit') +
+  '<div class="row"><button type="button" id="editcancel">Cancel</button>' +
+  '<button type="button" class="primary" id="editsend">Send request</button></div>' +
+  '<div class="hint">The request goes straight to the Claude session. This card locks while it regenerates. Keep reviewing the other cards, and a ding plays when the update lands.' +
+  (TOUCH ? '' : ' Cmd+Enter sends, Esc closes.') + '</div>';
+document.body.appendChild(editPanel);
+var editBackdrop = document.createElement('div');
+editBackdrop.id = 'editbackdrop';
+document.body.appendChild(editBackdrop);
+editBackdrop.addEventListener('click', function () { closeEditPanel(); });
+
+function ATTACH_HTML(key) { return ATTACH_TEMPLATE.split('__KEY__').join(key); }
+
+/* Keep the edit sheet above the iPhone keyboard, which covers fixed elements otherwise. */
+function fitEditPanel() {
+  var vv = window.visualViewport;
+  if (!vv || !editPanel.classList.contains('open') || window.innerWidth > 640) { editPanel.style.bottom = ''; return; }
+  var covered = window.innerHeight - vv.height - vv.offsetTop;
+  editPanel.style.bottom = (covered > 0 ? covered : 0) + 'px';
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', fitEditPanel);
+  window.visualViewport.addEventListener('scroll', fitEditPanel);
+}
+
+var editTarget = '__general';
+function openEditPanel() {
+  var kind = cardKind(idx);
+  editTarget = kind === 'item' ? cardId(idx) : '__general';
+  var target = editPanel.querySelector('.target');
+  if (kind === 'item') {
+    var h = active().querySelector('h2');
+    target.textContent = 'This card: ' + (h ? h.textContent : cardId(idx));
+  } else {
+    target.textContent = 'Whole sheet (general request)';
+  }
+  editPanel.classList.add('open');
+  editBackdrop.classList.add('open');
+  if (!TOUCH) setTimeout(function () { var ta = document.getElementById('editreq'); if (ta) ta.focus(); }, 60);
+}
+
+function closeEditPanel() {
+  editPanel.classList.remove('open');
+  editBackdrop.classList.remove('open');
+  editPanel.style.bottom = '';
+  var ta = document.getElementById('editreq');
+  if (ta) ta.blur();
+}
+
+function applyLocks() {
+  cards.forEach(function (c) {
+    c.classList.toggle('locked', pendingIds.indexOf(c.getAttribute('data-id')) >= 0);
+  });
+}
+
+function sendEditRequest() {
+  var ta = document.getElementById('editreq');
+  var text = ta ? ta.value.trim() : '';
+  var paths = attachPaths('__edit');
+  if (!text && !paths.length) { closeEditPanel(); return; }
+  if (isUploading('__edit')) { alertSoft('Wait for the photo to finish uploading, then send.'); return; }
+  var id = editTarget;
+  fetch(withT('/request-edit'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ card_id: id, text: text, attachments: paths })
+  }).then(function (r) {
+    if (!r.ok) throw new Error('bad status');
+    ta.value = '';
+    attachments['__edit'] = [];
+    renderAttach('__edit');
+    saveState();
+    closeEditPanel();
+    if (id !== '__general' && pendingIds.indexOf(id) < 0) { pendingIds.push(id); applyLocks(); }
+    var fr = active().querySelector('.card-frame');
+    if (fr && id !== '__general' && cardId(idx) === id) fr.scrollTop = 0;   /* phones: bring the lock banner into view */
+  }).catch(function () {
+    alertSoft('The sheet has stopped, so this request was not sent. Copy it into the Claude session instead.');
+  });
+}
+
+function dismissLock(id) {
+  fetch(withT('/request-edit'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ card_id: id, dismiss: true })
+  }).catch(function () {});
+  pendingIds = pendingIds.filter(function (x) { return x !== id; });
+  applyLocks();
+}
+
+/* Attachments. Each key (an item id, __general for the summary card, __edit for the edit panel)
+   holds a list of {path, name} for files already stored by the server beside the answers file. */
+var attachments = {};
+var uploadingCount = {};
+var toastTimer = null;
+
+function alertSoft(msg) {
+  var t = document.getElementById('toast');
+  if (!t) {
+    t = document.createElement('div'); t.id = 'toast';
+    t.setAttribute('role', 'status');
+    document.body.appendChild(t);
+  }
+  t.textContent = msg; t.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { t.style.display = 'none'; }, 3200);
+}
+
+function attachBox(key) { return document.querySelector('.attach[data-key="' + CSS.escape(key) + '"]'); }
+function attachPaths(key) { return (attachments[key] || []).map(function (a) { return a.path; }); }
+function isUploading(key) { return (uploadingCount[key] || 0) > 0; }
+
+function renderAttach(key) {
+  var box = attachBox(key);
+  if (!box) return;
+  var thumbs = box.querySelector('.thumbs');
+  Array.prototype.forEach.call(thumbs.querySelectorAll('.thumb:not(.uploading)'), function (el) { el.remove(); });
+  (attachments[key] || []).forEach(function (a) {
+    var el = document.createElement('div');
+    var url = withT('/attachment/' + encodeURIComponent(a.name));
+    var label = a.label || a.name;
+    el.className = 'thumb';
+    el.innerHTML = '<a target="_blank" rel="noopener"></a><button type="button" class="rm">&#215;</button>';
+    var link = el.querySelector('a');
+    link.href = url;
+    link.title = label;
+    var asFile = function () {
+      el.classList.add('file');
+      link.innerHTML = '<span class="ext"></span><span class="fname"></span>';
+      link.querySelector('.ext').textContent = (label.split('.').pop() || 'file').slice(0, 5);
+      link.querySelector('.fname').textContent = label;
+    };
+    if (/\.(jpe?g|png|webp|gif|heic|heif)$$/i.test(a.name)) {
+      var img = document.createElement('img');
+      img.alt = label;
+      img.onerror = asFile;
+      img.src = url;
+      link.appendChild(img);
+    } else {
+      asFile();
+    }
+    var rm = el.querySelector('.rm');
+    rm.setAttribute('data-name', a.name);
+    rm.setAttribute('aria-label', 'Remove ' + label);
+    thumbs.insertBefore(el, thumbs.querySelector('.thumb.uploading'));
+  });
+}
+
+function shrinkImage(file) {
+  /* Phone photos are large. Downscale to 2000 px on the long edge as JPEG. Anything that cannot be decoded
+     here (for example HEIC on a desktop browser) is uploaded as the original file. */
+  return new Promise(function (resolve) {
+    if (!/^image\//.test(file.type) || file.type === 'image/gif') { resolve(file); return; }
+    var url = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = function () {
+      var w = img.naturalWidth, h = img.naturalHeight;
+      var scale = Math.min(1, 2000 / Math.max(w, h));
+      var webSafe = /^image\/(jpeg|png|webp)$$/.test(file.type);
+      if (scale === 1 && webSafe && file.size < 4e6) { URL.revokeObjectURL(url); resolve(file); return; }
+      var c = document.createElement('canvas');
+      c.width = Math.round(w * scale); c.height = Math.round(h * scale);
+      var ctx = c.getContext('2d');
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      c.toBlob(function (b) { resolve(b || file); }, 'image/jpeg', 0.86);
+    };
+    img.onerror = function () { URL.revokeObjectURL(url); resolve(file); };
+    img.src = url;
+  });
+}
+
+var MAX_UPLOAD = 50 * 1024 * 1024;
+function uploadFile(key, file) {
+  var box = attachBox(key);
+  if (!box || box.classList.contains('off')) return;
+  if (file.size > MAX_UPLOAD && !/^image\//.test(file.type)) {
+    alertSoft((file.name || 'That file') + ' is over 50 MB, so it was not attached.');
+    return;
+  }
+  var thumbs = box.querySelector('.thumbs');
+  var temp = document.createElement('div');
+  temp.className = 'thumb uploading';
+  var preview = URL.createObjectURL(file);
+  if (/^image\//.test(file.type)) {
+    temp.innerHTML = '<img alt="">';
+    temp.querySelector('img').src = preview;
+  } else {
+    temp.classList.add('file');
+    temp.innerHTML = '<span class="fname"></span>';
+    temp.querySelector('.fname').textContent = file.name || 'file';
+  }
+  thumbs.appendChild(temp);
+  uploadingCount[key] = (uploadingCount[key] || 0) + 1;
+  var done = function () {
+    uploadingCount[key] -= 1;
+    temp.remove();
+    URL.revokeObjectURL(preview);
+  };
+  shrinkImage(file).then(function (blob) {
+    var name = (blob === file) ? (file.name || 'image') : ((file.name || 'image').replace(/\.[^.]*$$/, '') + '.jpg');
+    return fetch(withT('/upload?card=' + encodeURIComponent(key) + '&name=' + encodeURIComponent(name)), {
+      method: 'POST', headers: { 'Content-Type': blob.type || 'application/octet-stream' }, body: blob
+    });
+  }).then(function (r) {
+    if (!r.ok) throw new Error('bad status');
+    return r.json();
+  }).then(function (j) {
+    done();
+    (attachments[key] = attachments[key] || []).push({ path: j.path, name: j.name, label: file.name || j.name });
+    renderAttach(key);
+    saveState();
+  }).catch(function () {
+    done();
+    alertSoft((file.name || 'That file') + ' could not be uploaded. It may be too large (50 MB at most), or the sheet has stopped.');
+  });
+}
+
+function removeAttachment(key, name) {
+  attachments[key] = (attachments[key] || []).filter(function (a) { return a.name !== name; });
+  renderAttach(key);
+  saveState();
+  fetch(withT('/upload-remove'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: name })
+  }).catch(function () {});
+}
+
+document.addEventListener('change', function (e) {
+  var input = e.target;
+  if (!input || input.type !== 'file') return;
+  var box = input.closest('.attach');
+  if (!box) return;
+  var key = box.getAttribute('data-key');
+  Array.prototype.forEach.call(input.files || [], function (f) { uploadFile(key, f); });
+  input.value = '';
+});
+
+/* Which attachment list a text box or drop target feeds: its card, the summary, or the edit panel. */
+function attachKeyFor(el) {
+  if (!el || !el.closest) return null;
+  if (el.closest('#editpanel')) return '__edit';
+  var card = el.closest('.card');
+  if (!card) return null;
+  var kind = card.getAttribute('data-kind');
+  if (kind === 'item') return card.getAttribute('data-id');
+  if (kind === 'summary') return '__general';
+  return null;
+}
+
+/* Paste a screenshot (or any copied file) straight into a notes box. Plain text pastes as normal. */
+document.addEventListener('paste', function (e) {
+  var key = attachKeyFor(e.target);
+  if (!key || !e.clipboardData) return;
+  var files = Array.prototype.slice.call(e.clipboardData.files || []);
+  if (!files.length) return;
+  if ((e.clipboardData.getData('text/plain') || '').trim()) return;   /* text with a picture of itself: paste the text */
+  var box = attachBox(key);
+  if (!box || box.classList.contains('off')) return;
+  e.preventDefault();
+  files.forEach(function (f, i) {
+    if (!f.name || f.name === 'image.png') {
+      try { f = new File([f], 'pasted-' + (i + 1) + '.' + ((f.type.split('/')[1] || 'png').replace('jpeg', 'jpg')), { type: f.type }); } catch (err) {}
+    }
+    uploadFile(key, f);
+  });
+  alertSoft(files.length === 1 ? 'Attached the pasted image.' : 'Attached ' + files.length + ' pasted files.');
+});
+
+/* Drop files anywhere on a card or the edit panel. */
+var dropDepth = 0;
+function dropTarget(e) { return editPanel.classList.contains('open') ? editPanel : active(); }
+document.addEventListener('dragenter', function (e) {
+  if (!e.dataTransfer || Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') < 0) return;
+  dropDepth++;
+  var t = dropTarget(e);
+  if (attachKeyFor(t.querySelector('.attach') || t)) t.classList.add('dropping');
+});
+document.addEventListener('dragleave', function () {
+  dropDepth = Math.max(0, dropDepth - 1);
+  if (!dropDepth) Array.prototype.forEach.call(document.querySelectorAll('.dropping'), function (el) { el.classList.remove('dropping'); });
+});
+document.addEventListener('dragover', function (e) {
+  if (e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') >= 0) e.preventDefault();
+});
+document.addEventListener('drop', function (e) {
+  if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+  e.preventDefault();
+  dropDepth = 0;
+  Array.prototype.forEach.call(document.querySelectorAll('.dropping'), function (el) { el.classList.remove('dropping'); });
+  var t = dropTarget(e);
+  var box = t.querySelector('.attach');
+  var key = box ? box.getAttribute('data-key') : null;
+  if (!key) { alertSoft('Files can be attached on the cards, the last card, or an edit request.'); return; }
+  Array.prototype.forEach.call(e.dataTransfer.files, function (f) { uploadFile(key, f); });
+});
+
+document.addEventListener('click', function (e) {
+  var rm = e.target && e.target.closest ? e.target.closest('.thumb .rm') : null;
+  if (!rm) return;
+  var box = rm.closest('.attach');
+  removeAttachment(box.getAttribute('data-key'), rm.getAttribute('data-name'));
+});
+
+/* Swipe left or right on a card to move between cards. Text boxes, buttons and sideways-scrolling
+   blocks keep their own gestures. Starts at the very left edge are left to the browser. */
+function inSidewaysScroller(el) {
+  var main = document.getElementById('main');
+  while (el && el !== main && el.nodeType === 1) {
+    if (el.scrollWidth > el.clientWidth + 2) {
+      var ox = getComputedStyle(el).overflowX;
+      if (ox === 'auto' || ox === 'scroll') return true;
+    }
+    el = el.parentNode;
+  }
+  return false;
+}
+var swipe = null;
+document.getElementById('main').addEventListener('touchstart', function (e) {
+  swipe = null;
+  if (e.touches.length !== 1) return;
+  var t = e.target, p = e.touches[0];
+  if (p.clientX < 24) return;
+  if (t.closest && t.closest('textarea, input, button, label, select, .attach, .track')) return;
+  if (inSidewaysScroller(t)) return;
+  swipe = { x: p.clientX, y: p.clientY, t: Date.now() };
+}, { passive: true });
+document.getElementById('main').addEventListener('touchend', function (e) {
+  if (!swipe) return;
+  var p = e.changedTouches[0];
+  var dx = p.clientX - swipe.x, dy = p.clientY - swipe.y, dt = Date.now() - swipe.t;
+  swipe = null;
+  if (Math.abs(dx) < 60 || Math.abs(dx) < 1.6 * Math.abs(dy) || dt > 900) return;
+  if (editPanel.classList.contains('open')) return;
+  gestured = true;
+  hideLookup();
+  show(idx + (dx < 0 ? 1 : -1), true);
+}, { passive: true });
+
+var lookupPop = document.createElement('div');
+lookupPop.id = 'lookuppop';
+document.body.appendChild(lookupPop);
+
+function hideLookup() { lookupPop.style.display = 'none'; }
+
+document.addEventListener('click', function (e) {
+  var t = e.target && e.target.closest ? e.target.closest('.lookup') : null;
+  if (t && t.getAttribute('data-info')) {
+    var r = t.getBoundingClientRect();
+    lookupPop.textContent = t.getAttribute('data-info');
+    lookupPop.style.display = 'block';
+    lookupPop.style.left = Math.max(12, Math.min(r.left, window.innerWidth - 360)) + 'px';
+    lookupPop.style.top = Math.min(r.bottom + 8, window.innerHeight - 140) + 'px';
+    e.stopPropagation();
+  } else if (!lookupPop.contains(e.target)) {
+    hideLookup();
+  }
+});
+
+function setVerdict(value) {
+  var card = active();
+  if (card.getAttribute('data-kind') !== 'item') return;
+  var input = card.querySelector('input[value="' + value + '"]');
+  if (!input) return;
+  if (input.checked) input.checked = false;
+  else input.checked = true;
+  syncNotes();
+  saveState();
+}
+
+function syncNotes() {
+  cards.forEach(function (c) {
+    if (c.getAttribute('data-kind') !== 'item') return;
+    var id = c.getAttribute('data-id');
+    var ta = document.getElementById('comment-' + id);
+    if (!ta) return;
+    var good = c.querySelector('input[value="good"]:checked');
+    ta.disabled = !!good;
+    var box = c.querySelector('.attach');
+    if (box) {
+      box.classList.toggle('off', !!good);
+      var fi = box.querySelector('input[type="file"]');
+      if (fi) fi.disabled = !!good;
+    }
+  });
+}
+
+function focusNotes() {
+  var ta = active().querySelector('textarea');
+  if (ta && !ta.disabled) { ta.focus(); return true; }
+  return false;
+}
+
+function poll() {
+  fetch(withT('/status')).then(function (r) { return r.json(); }).then(function (st) {
+    for (var id in st.audio) audioState[id] = st.audio[id];
+    if (audioState[cardId(idx)] === 'ready' && !player.src) loadAudio(false);
+    updateAudioUI();
+    if (st.pending) { pendingIds = st.pending; applyLocks(); }
+    if (st.version) {
+      if (pageVersion === null) pageVersion = st.version;
+      else if (st.version !== pageVersion) { pageVersion = st.version; ding(); refreshCards(); }
+    }
+    setTimeout(poll, 1500);
+  }).catch(function () { setTimeout(poll, 2500); });
+}
+
+function refreshCards() {
+  fetch(withT('/cards')).then(function (r) { return r.json(); }).then(function (data) {
+    if (data.narrations) NARR = data.narrations;
+    var newIds = data.items.map(function (i) { return i.id; });
+    var hadIntro = !!document.querySelector('.card[data-kind="intro"]');
+    if (JSON.stringify(newIds) !== JSON.stringify(ITEM_IDS) || (typeof data.has_intro === 'boolean' && data.has_intro !== hadIntro)) {
+      saveState();
+      location.reload();
+      return;
+    }
+    data.items.forEach(function (it) {
+      var card = document.querySelector('.card[data-id="' + CSS.escape(it.id) + '"]');
+      if (!card) return;
+      var h = card.querySelector('h2');
+      if (h) { h.textContent = it.heading; h.classList.toggle('chg', !!it.heading_changed); }
+      var b = card.querySelector('.body'); if (b) b.innerHTML = it.body;
+      var askEl = card.querySelector('.ask');
+      if (it.ask) {
+        if (!askEl) {
+          askEl = document.createElement('div'); askEl.className = 'ask';
+          card.querySelector('.card-scroll').appendChild(askEl);
+        }
+        askEl.textContent = it.ask;
+        askEl.classList.toggle('chg', !!it.ask_changed);
+      } else if (askEl) { askEl.remove(); }
+    });
+    var introCard = document.querySelector('.card[data-kind="intro"]');
+    if (introCard) {
+      var ih = introCard.querySelector('h2'); if (ih) ih.textContent = data.title;
+      var ib = introCard.querySelector('.body'); if (ib) ib.innerHTML = data.intro;
+    }
+    hideLookup();
+    updateLegend();
+    updateAudioUI();
+  }).catch(function () {});
+}
+
+/* State is saved on every change, keyed by this server run, so a phone that drops the tab in the
+   background (common after using the camera), or a closed and reopened tab, comes back to the same
+   card with nothing lost. */
+var STATE_KEY = 'rs-live-' + BOOT_ID;
+
+function saveState() {
+  var s = { idx: idx, card: cardId(idx), saved: Date.now(), general: '', items: {}, attachments: attachments };
+  ITEM_IDS.forEach(function (id) {
+    var v = document.querySelector('input[name="verdict-' + CSS.escape(id) + '"]:checked');
+    var ta = document.getElementById('comment-' + id);
+    s.items[id] = { verdict: v ? v.value : '', comment: ta ? ta.value : '' };
+  });
+  var g = document.getElementById('general');
+  if (g) s.general = g.value;
+  try { localStorage.setItem(STATE_KEY, JSON.stringify(s)); } catch (err) {}
+}
+
+function restoreState() {
+  var raw = null;
+  try {
+    raw = localStorage.getItem(STATE_KEY);
+    /* Keep only the newest few sheets' saved state. */
+    var old = [];
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (!k || k.indexOf('rs-live-') !== 0 || k === STATE_KEY) continue;
+      var when = 0;
+      try { when = JSON.parse(localStorage.getItem(k)).saved || 0; } catch (err) {}
+      old.push({ k: k, when: when });
+    }
+    old.sort(function (a, b) { return b.when - a.when; });
+    old.slice(8).forEach(function (o) { localStorage.removeItem(o.k); });
+  } catch (err) {}
+  if (!raw) return;
+  try {
+    var s = JSON.parse(raw);
+    var att = s.attachments || {};
+    Object.keys(att).forEach(function (k) {
+      if (Array.isArray(att[k]) && att[k].length) { attachments[k] = att[k]; renderAttach(k); }
+    });
+    Object.keys(s.items || {}).forEach(function (id) {
+      var it = s.items[id];
+      if (it.verdict) {
+        var input = document.querySelector('input[name="verdict-' + CSS.escape(id) + '"][value="' + CSS.escape(it.verdict) + '"]');
+        if (input) input.checked = true;
+      }
+      var ta = document.getElementById('comment-' + id);
+      if (ta && it.comment) ta.value = it.comment;
+    });
+    var g = document.getElementById('general');
+    if (g && s.general) g.value = s.general;
+    var byId = -1;
+    cards.forEach(function (c, k) { if (s.card && c.getAttribute('data-id') === s.card) byId = k; });
+    if (byId >= 0) idx = byId;
+    else if (typeof s.idx === 'number' && s.idx >= 0 && s.idx < cards.length) idx = s.idx;
+  } catch (err) {}
+}
+
+function send() {
+  var btn = document.getElementById('send');
+  for (var k in uploadingCount) {
+    if (uploadingCount[k] > 0) { alertSoft('A photo is still uploading. Send again in a moment.'); return; }
+  }
+  btn.disabled = true; btn.textContent = 'Sending…';
+  var tnext = document.getElementById('tnext');
+  if (tnext) { tnext.disabled = true; tnext.textContent = 'Sending…'; }
+  var items = {};
+  ITEM_IDS.forEach(function (id) {
+    var v = document.querySelector('input[name="verdict-' + CSS.escape(id) + '"]:checked');
+    var ta = document.getElementById('comment-' + id);
+    items[id] = { verdict: v ? v.value : 'iterate', comment: ta ? ta.value.trim() : '' };
+    var paths = attachPaths(id);
+    if (paths.length && !(v && v.value === 'good')) items[id].attachments = paths;
+  });
+  var payload = {
+    items: items,
+    general: document.getElementById('general').value.trim(),
+    submitted: true
+  };
+  var gpaths = attachPaths('__general');
+  if (gpaths.length) payload.general_attachments = gpaths;
+  fetch(withT('/submit'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  }).then(function (res) {
+    if (!res.ok) throw new Error('bad status');
+    player.pause();
+    var counts = { good: 0, change: 0, drop: 0, iterate: 0 }, files = gpaths.length;
+    ITEM_IDS.forEach(function (id) {
+      counts[items[id].verdict] = (counts[items[id].verdict] || 0) + 1;
+      files += (items[id].attachments || []).length;
+    });
+    var parts = [];
+    if (counts.good) parts.push(counts.good + ' good as is');
+    if (counts.change) parts.push(counts.change + ' to change');
+    if (counts.drop) parts.push(counts.drop + ' to drop');
+    if (counts.iterate) parts.push(counts.iterate + ' to develop further');
+    var line = parts.join(', ') + (files ? ', with ' + files + (files === 1 ? ' file' : ' files') : '') + '.';
+    document.getElementById('main').innerHTML =
+      '<div class="done"><div class="tick" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>' +
+      '<h2>Sent to Claude</h2><p class="tally"></p><p class="next">You can close this tab and go back to the session.</p></div>';
+    document.querySelector('.done .tally').textContent = line.charAt(0).toUpperCase() + line.slice(1);
+    var pb = document.getElementById('pbar'); if (pb) pb.querySelector('b').style.width = '100%';
+    var nav = document.querySelector('header .nav'); if (nav) nav.style.visibility = 'hidden';
+    document.getElementById('progress').textContent = 'Done';
+    closeEditPanel();
+    document.getElementById('legend').remove();
+    var tb = document.getElementById('touchbar'); if (tb) tb.remove();
+    try { localStorage.removeItem(STATE_KEY); } catch (err) {}
+  }).catch(function () {
+    if (tnext) { tnext.disabled = false; tnext.textContent = 'Send to Claude (retry)'; }
+    var text = JSON.stringify(payload, null, 2);
+    var finish = function (copied) {
+      var panel = document.getElementById('fallback');
+      if (!panel) {
+        panel = document.createElement('div');
+        panel.id = 'fallback';
+        panel.className = 'fallback';
+        active().querySelector('.card-frame').appendChild(panel);
+      }
+      panel.innerHTML = '<p>' + (copied
+        ? 'The local server behind this page is gone, so your comments were copied to the clipboard instead. Paste them into the Claude session and nothing is lost.'
+        : 'The local server behind this page is gone. Copy the block below and paste it into the Claude session; nothing is lost.')
+        + '</p><pre></pre>';
+      panel.querySelector('pre').textContent = text;
+      panel.scrollIntoView({ behavior: 'smooth' });
+      btn.disabled = false; btn.textContent = 'Send to Claude (retry)';
+    };
+    try {
+      if (!navigator.clipboard || !window.isSecureContext) throw new Error('no clipboard');
+      navigator.clipboard.writeText(text).then(function () { finish(true); }, function () { finish(false); });
+    } catch (err) { finish(false); }
+  });
+}
+
+document.addEventListener('keydown', function (e) {
+  var inField = e.target && (e.target.tagName === 'TEXTAREA' ||
+    (e.target.tagName === 'INPUT' && !/^(radio|checkbox|file|button)$$/.test(e.target.type)));
+  if (inField) {
+    if (e.key === 'Escape') {
+      if (e.target.id === 'editreq') closeEditPanel();
+      e.target.blur(); e.preventDefault();
+    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && e.target.id === 'editreq') {
+      e.preventDefault(); sendEditRequest();
+    }
+    return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  gestured = true;
+  switch (e.key) {
+    case 'Escape': hideLookup(); closeEditPanel(); break;
+    case 'e': e.preventDefault(); openEditPanel(); break;
+    case ' ': e.preventDefault(); togglePlay(); break;
+    case 's': seek(5); break;
+    case 'a': seek(-5); break;
+    case ',': case '<': changeRate(-0.25); break;
+    case '.': case '>': changeRate(0.25); break;
+    case 'n': e.preventDefault(); focusNotes(); break;
+    case 'ArrowRight': case 'j': show(idx + 1, true); break;
+    case 'ArrowLeft': case 'k': show(idx - 1, true); break;
+    case 'g': setVerdict('good'); break;
+    case 'c': setVerdict('change'); break;
+    case 'd': setVerdict('drop'); break;
+    case 'Enter':
+      e.preventDefault();
+      if (cardKind(idx) === 'summary') send();
+      else show(idx + 1, true);
+      break;
+  }
+});
+
+document.getElementById('prev').addEventListener('click', function () { gestured = true; show(idx - 1, true); });
+document.getElementById('next').addEventListener('click', function () { gestured = true; show(idx + 1, true); });
+document.getElementById('send').addEventListener('click', send);
+document.getElementById('editbtn').addEventListener('click', function () { gestured = true; openEditPanel(); });
+document.getElementById('tprev').addEventListener('click', function () { gestured = true; show(idx - 1, true); });
+document.getElementById('tnext').addEventListener('click', function () {
+  gestured = true;
+  if (cardKind(idx) === 'summary') send();
+  else show(idx + 1, true);
+});
+document.addEventListener('input', function (e) {
+  if (e.target && e.target.tagName === 'TEXTAREA' && e.target.id !== 'editreq') saveState();
+});
+window.addEventListener('pagehide', saveState);
+document.getElementById('editcancel').addEventListener('click', closeEditPanel);
+document.getElementById('editsend').addEventListener('click', sendEditRequest);
+document.getElementById('main').addEventListener('click', function (e) {
+  var t = e.target && e.target.closest ? e.target.closest('button') : null;
+  if (!t) return;
+  gestured = true;
+  if (t.classList.contains('dismisslock')) dismissLock(cardId(idx));
+  else if (t.classList.contains('play')) togglePlay();
+  else if (t.classList.contains('fwd')) seek(5);
+  else if (t.classList.contains('back')) seek(-5);
+  else if (t.classList.contains('slower')) changeRate(-0.25);
+  else if (t.classList.contains('faster')) changeRate(0.25);
+});
+document.getElementById('main').addEventListener('change', function (e) {
+  if (e.target && e.target.name && e.target.name.indexOf('verdict-') === 0) { syncNotes(); saveState(); }
+});
+/* Tapping a chosen verdict again unsets it, matching the keyboard (same key again unsets). */
+document.getElementById('main').addEventListener('click', function (e) {
+  if (!e.target || e.target.tagName === 'INPUT') return;
+  var label = e.target.closest ? e.target.closest('.verdicts label') : null;
+  if (!label) return;
+  var input = label.querySelector('input');
+  if (input && input.checked) {
+    e.preventDefault();
+    input.checked = false;
+    syncNotes(); saveState();
+  }
+});
+player.addEventListener('timeupdate', updateAudioUI);
+/* Tap or drag on the track to jump to that point in the narration. */
+document.getElementById('main').addEventListener('pointerdown', function (e) {
+  var track = e.target && e.target.closest ? e.target.closest('.audiorow .track') : null;
+  if (!track || !player.src || !isFinite(player.duration)) return;
+  var seekTo = function (ev) {
+    var r = track.getBoundingClientRect();
+    var f = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+    player.currentTime = f * player.duration;
+    updateAudioUI();
+  };
+  seekTo(e);
+  track.setPointerCapture(e.pointerId);
+  var move = function (ev) { seekTo(ev); };
+  var up = function () { track.removeEventListener('pointermove', move); track.removeEventListener('pointerup', up); track.removeEventListener('pointercancel', up); };
+  track.addEventListener('pointermove', move);
+  track.addEventListener('pointerup', up);
+  track.addEventListener('pointercancel', up);
+});
+player.addEventListener('play', updateAudioUI);
+player.addEventListener('pause', updateAudioUI);
+player.addEventListener('loadedmetadata', updateAudioUI);
+player.addEventListener('play', applyRate);
+player.addEventListener('loadedmetadata', applyRate);
+
+if (TOUCH) {
+  Array.prototype.forEach.call(document.querySelectorAll('[data-touch-placeholder]'), function (el) {
+    el.setAttribute('placeholder', el.getAttribute('data-touch-placeholder'));
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('.addlbl'), function (el) { el.textContent = 'Add photo or file'; });
+}
+restoreState();
+syncNotes();
+show(idx, false);
+updateRateUI();
+poll();
+</script>
+</body>
+</html>
+""")
+
+AUDIO_ROW = """<div class="audiorow">
+<button class="play" type="button"><svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11a.5.5 0 0 0 .76.43l9-5.5a.5.5 0 0 0 0-.86l-9-5.5A.5.5 0 0 0 4 2.5z"/></svg><svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" rx="1"/><rect x="9.5" y="2.5" width="3" height="11" rx="1"/></svg><span class="plabel">Play</span></button>
+<button class="back" type="button" aria-label="Back 5 seconds" title="Back 5 seconds (a)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3V1L4.5 3.75 8 6.5V4.5a4 4 0 1 1-4 4H2.5A5.5 5.5 0 1 0 8 3z"/></svg>5</button>
+<button class="fwd" type="button" aria-label="Ahead 5 seconds" title="Ahead 5 seconds (s)">5<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3V1l3.5 2.75L8 6.5V4.5a4 4 0 1 0 4 4h1.5A5.5 5.5 0 1 1 8 3z"/></svg></button>
+<span class="scrub"><span class="track" aria-hidden="true"><i><b></b></i></span><span class="time">0:00 / 0:00</span></span>
+<span class="ratebox"><button class="slower" type="button" aria-label="Slower" title="Slower (comma)">&#8722;</button><span class="rate">1x</span><button class="faster" type="button" aria-label="Faster" title="Faster (full stop)">+</button></span>
+<span class="gen">Generating audio&#8230;</span>
+<span class="failed">Audio unavailable for this card</span>
+</div>"""
+
+ATTACH_HTML = ('<div class="attach" data-key="__KEY__"><div class="thumbs"></div>'
+               '<label class="addphoto"><input type="file" multiple>'
+               '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.6 3.2 5 8.8a1.6 1.6 0 0 0 2.3 2.3l5.3-5.3a3 3 0 0 0-4.3-4.3L2.9 6.9a4.4 4.4 0 0 0 6.2 6.2l4.2-4.2-1-1-4.2 4.2a3 3 0 0 1-4.2-4.2l5.4-5.4a1.6 1.6 0 0 1 2.3 2.3L6.3 10.1a.2.2 0 0 1-.3-.3l5.6-5.6-1-1z"/></svg><span class="addlbl">Attach a file</span></label>'
+               '<span class="attachhint">or paste a screenshot, or drop a file on the card</span></div>')
+
+INTRO_CARD_TEMPLATE = """<section class="card" data-id="__intro" data-kind="intro">
+<div class="card-frame">
+<div class="card-scroll">
+<h2>{title}</h2>
+<div class="body">{intro}</div>
+</div>
+<div class="card-tools">
+{audio_row}
+</div>
+</div>
+</section>
+"""
+
+ITEM_CARD_TEMPLATE = """<section class="card" data-id="{id}" data-kind="item">
+<div class="card-frame">
+<div class="lockbar"><span>Edit requested. Claude is regenerating this card; keep reviewing the others, a ding plays when it lands.</span><button class="dismisslock" type="button">Dismiss</button></div>
+<div class="card-scroll">
+<h2{hclass}>{heading}</h2>
+<div class="body">{body}</div>
+{ask_html}
+</div>
+<div class="card-tools">
+{audio_row}
+<div class="verdicts">
+<label class="v-good" title="Done; notes close"><input type="radio" name="verdict-{id}" value="good">Good as is</label>
+<label title="Keep it, but fundamentally different"><input type="radio" name="verdict-{id}" value="change">Change</label>
+<label class="v-drop" title="This goes"><input type="radio" name="verdict-{id}" value="drop">Drop</label>
+</div>
+<textarea id="comment-{id}" placeholder="Your reaction (n to focus, esc to leave)" data-touch-placeholder="Your reaction"></textarea>
+{attach_html}
+</div>
+</div>
+</section>
+"""
+
+SUMMARY_CARD_TEMPLATE = """<section class="card" data-id="__summary" data-kind="summary">
+<div class="card-frame">
+<div class="card-scroll">
+<h2>Anything else</h2>
+<div class="summary-note">Last card. General comments below, then send everything back to the session.</div>
+<textarea id="general" placeholder="General comments, things the items missed"></textarea>
+{attach_html}
+<div class="sendrow"><button id="send" type="button">Send to Claude</button></div>
+</div>
+</div>
+</section>
+"""
+
+
+def script_json(value):
+    """JSON that is safe to place inside a <script> element."""
+    return json.dumps(value).replace("</", "<\\/")
+
+
+def build_page(spec, has_intro, narr=None):
+    cards_html = []
+    if has_intro:
+        cards_html.append(INTRO_CARD_TEMPLATE.format(
+            title=html.escape(spec["title"]),
+            intro=spec.get("intro", ""),
+            audio_row=AUDIO_ROW,
+        ))
+    for item in spec["items"]:
+        ask = item.get("ask", "")
+        ask_cls = "ask chg" if item.get("_ask_changed") else "ask"
+        ask_html = f'<div class="{ask_cls}">{html.escape(ask)}</div>' if ask else ""
+        cards_html.append(ITEM_CARD_TEMPLATE.format(
+            id=html.escape(item["id"]),
+            heading=html.escape(item["heading"]),
+            hclass=' class="chg"' if item.get("_heading_changed") else "",
+            body=item["body"],
+            ask_html=ask_html,
+            audio_row=AUDIO_ROW,
+            attach_html=ATTACH_HTML.replace("__KEY__", html.escape(item["id"])),
+        ))
+    cards_html.append(SUMMARY_CARD_TEMPLATE.format(attach_html=ATTACH_HTML.replace("__KEY__", "__general")))
+    return PAGE_TEMPLATE.substitute(
+        title=html.escape(spec["title"]),
+        cards_html="\n".join(cards_html),
+        item_ids_json=script_json([i["id"] for i in spec["items"]]),
+        narr_json=script_json(narr or {}),
+        attach_json=script_json(ATTACH_HTML),
+        boot_id_json=json.dumps(BOOT_ID),
+        token_json=json.dumps(TOKEN),
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("items_file", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=0, help="0 = pick a free port")
+    parser.add_argument("--open", action="store_true", help="open the browser")
+    parser.add_argument("--host", default="127.0.0.1", help="address to listen on, e.g. the Tailscale IP so a phone can open the sheet")
+    parser.add_argument("--public-host", default=None, help="hostname to print in the URL, e.g. the Tailscale machine name")
+    parser.add_argument("--phone", action="store_true",
+                        help="listen on this Mac's Tailscale address and print its Tailscale name, so one link works on the Mac and the phone")
+    args = parser.parse_args()
+    if args.phone:
+        found = tailscale_address()
+        if not found:
+            parser.error("--phone needs Tailscale running; none found")
+        args.host, ts_name = found
+        args.public_host = args.public_host or ts_name
+    attach_dir = args.out.with_name(args.out.stem + ".attachments")
+
+    def load_spec():
+        spec = json.loads(args.items_file.read_text())
+        intro_text = strip_html(spec.get("intro", ""))
+        has_intro = bool(intro_text)
+        narr = {}
+        if has_intro:
+            narr["__intro"] = spec["title"].strip().rstrip(".") + ". " + intro_text
+        for item in spec["items"]:
+            narr[item["id"]] = narration_for(item)
+        narr["__summary"] = (
+            "Last card. Anything else on your mind, then send it all back."
+        )
+        return spec, has_intro, narr
+
+    spec, has_intro, narrations = load_spec()
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    snap_path = CACHE_DIR / (
+        "prev-" + hashlib.sha256(str(args.items_file.resolve()).encode()).hexdigest()[:16] + ".json"
+    )
+    prev_spec = None
+    if snap_path.exists():
+        try:
+            prev_spec = json.loads(snap_path.read_text())
+        except Exception:
+            prev_spec = None
+    marked = mark_spec(spec, prev_spec)
+    snap_path.write_text(json.dumps(spec))
+
+    audio_lock = threading.Lock()
+    audio_files = {}   # id -> Path
+    audio_status = {cid: "pending" for cid in narrations}
+
+    requests_path = args.items_file.with_name(args.items_file.stem + ".edit-requests.jsonl")
+    pending_lock = threading.Lock()
+    pending = {}       # card_id -> requested edit text; "__general" is recorded but never locks a card
+
+    state = {
+        "spec": spec, "has_intro": has_intro, "narrations": narrations,
+        "marked": marked,
+        "page": build_page(marked, has_intro, narrations).encode(),
+        "mtime": args.items_file.stat().st_mtime, "version": 1,
+    }
+    reload_lock = threading.Lock()
+    upload_lock = threading.Lock()
+
+    def worker(cid, text):
+        try:
+            path = generate_audio(text)
+            with audio_lock:
+                if state["narrations"].get(cid) == text:
+                    audio_files[cid] = path
+                    audio_status[cid] = "ready"
+        except Exception:
+            with audio_lock:
+                if state["narrations"].get(cid) == text:
+                    audio_status[cid] = "failed"
+
+    executor = ThreadPoolExecutor(max_workers=3)
+    for cid, text in narrations.items():
+        executor.submit(worker, cid, text)
+
+    def maybe_reload():
+        """Live reload: pick up edits to the items file while the sheet is open."""
+        with reload_lock:
+            try:
+                mtime = args.items_file.stat().st_mtime
+            except OSError:
+                return
+            if mtime == state["mtime"]:
+                return
+            try:
+                new_spec, new_has_intro, new_narr = load_spec()
+            except Exception:
+                return  # mid-write or invalid JSON; retried on the next poll
+            with audio_lock:
+                for cid, text in new_narr.items():
+                    if state["narrations"].get(cid) != text:
+                        audio_status[cid] = "pending"
+                        audio_files.pop(cid, None)
+                        executor.submit(worker, cid, text)
+                for cid in list(audio_status):
+                    if cid not in new_narr:
+                        audio_status.pop(cid, None)
+                        audio_files.pop(cid, None)
+                state["narrations"] = new_narr
+            old_items = {i["id"]: i for i in state["spec"].get("items", [])}
+            changed_ids = set()
+            for it in new_spec.get("items", []):
+                pi = old_items.get(it["id"])
+                if (pi is None or pi.get("heading") != it.get("heading")
+                        or pi.get("body") != it.get("body")
+                        or pi.get("ask", "") != it.get("ask", "")):
+                    changed_ids.add(it["id"])
+            with pending_lock:
+                for cid in list(pending):
+                    if cid in changed_ids or cid == "__general":
+                        pending.pop(cid)
+            new_marked = mark_spec(new_spec, state["spec"])
+            state["spec"] = new_spec
+            state["has_intro"] = new_has_intro
+            state["marked"] = new_marked
+            state["page"] = build_page(new_marked, new_has_intro, new_narr).encode()
+            state["mtime"] = mtime
+            state["version"] += 1
+            try:
+                snap_path.write_text(json.dumps(new_spec))
+            except OSError:
+                pass
+
+    allowed_hosts = {h for h in (args.host, args.public_host, "localhost", "127.0.0.1", "[::1]", "::1") if h}
+    if args.public_host:
+        allowed_hosts.add(args.public_host.split(".")[0])   # the short Tailscale name works too
+
+    def own_attachment(p):
+        """The absolute path if p names a file inside the attachments folder, else None."""
+        if not isinstance(p, str) or not p:
+            return None
+        try:
+            target = Path(p).resolve()
+            if target.parent == attach_dir.resolve() and target.is_file():
+                return str(target)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def clean_answers(data):
+        """Keep the answers file to the expected shape, with attachments limited to our own folder."""
+        items = data.get("items") if isinstance(data.get("items"), dict) else {}
+        out = {"items": {}, "general": str(data.get("general") or ""), "submitted": True}
+        for cid, it in items.items():
+            if not isinstance(it, dict):
+                continue
+            entry = {"verdict": str(it.get("verdict") or "iterate"), "comment": str(it.get("comment") or "")}
+            files = [f for f in (own_attachment(x) for x in (it.get("attachments") or [])) if f]
+            if files:
+                entry["attachments"] = files
+            out["items"][str(cid)] = entry
+        general_files = [f for f in (own_attachment(x) for x in (data.get("general_attachments") or [])) if f]
+        if general_files:
+            out["general_attachments"] = general_files
+        return out
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code, ctype, body, extra=None):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Referrer-Policy", "no-referrer")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _host_ok(self):
+            """Refuse requests addressed to a name we do not serve (blocks DNS rebinding)."""
+            if args.host in ("0.0.0.0", "::", ""):
+                return True
+            host = (self.headers.get("Host") or "").strip()
+            name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+            return name in allowed_hosts
+
+        def _token_ok(self, query):
+            from urllib.parse import parse_qs
+            supplied = (parse_qs(query).get("t") or [""])[0] or self.headers.get("X-Review-Token", "")
+            return secrets.compare_digest(supplied, TOKEN)
+
+        def _body(self, limit):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                length = -1
+            if length < 0 or length > limit:
+                return None
+            return self.rfile.read(length)
+
+        def do_GET(self):
+            from urllib.parse import urlparse, unquote
+            route = urlparse(self.path)
+            if not self._host_ok():
+                self._send(421, "text/plain", b"wrong host")
+                return
+            if route.path in ("/", "/index.html"):
+                self._send(200, "text/html; charset=utf-8", state["page"], {"Cache-Control": "no-store"})
+                return
+            if route.path == "/favicon.ico":
+                self._send(204, "text/plain", b"")
+                return
+            if not self._token_ok(route.query):
+                self._send(403, "text/plain", b"missing or wrong token")
+                return
+            if route.path == "/status":
+                maybe_reload()
+                with pending_lock:
+                    locked = [cid for cid in pending if cid != "__general"]
+                with audio_lock:
+                    body = json.dumps({
+                        "audio": dict(audio_status),
+                        "version": state["version"],
+                        "pending": locked,
+                    }).encode()
+                self._send(200, "application/json", body)
+                return
+            if route.path == "/cards":
+                spec_now = state["marked"]
+                body = json.dumps({
+                    "version": state["version"],
+                    "title": spec_now["title"],
+                    "has_intro": state["has_intro"],
+                    "narrations": state["narrations"],
+                    "intro": spec_now.get("intro", ""),
+                    "items": [
+                        {"id": i["id"], "heading": i["heading"],
+                         "body": i["body"], "ask": i.get("ask", ""),
+                         "heading_changed": bool(i.get("_heading_changed")),
+                         "ask_changed": bool(i.get("_ask_changed"))}
+                        for i in spec_now["items"]
+                    ],
+                }).encode()
+                self._send(200, "application/json", body)
+                return
+            if route.path.startswith("/attachment/"):
+                name = unquote(route.path[len("/attachment/"):])
+                target = attach_dir / name
+                if "/" in name or "\\" in name or name.startswith(".") or not target.is_file():
+                    self._send(404, "text/plain", b"no such attachment")
+                    return
+                ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                extra = {"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"}
+                if not (ctype in INLINE_TYPES or ctype == "application/pdf" or ctype.startswith("text/plain")):
+                    extra["Content-Disposition"] = "attachment"   # never render uploaded HTML or SVG in this page's origin
+                self._send(200, ctype, target.read_bytes(), extra)
+                return
+            if route.path.startswith("/audio/"):
+                cid = unquote(route.path[len("/audio/"):])
+                with audio_lock:
+                    path = audio_files.get(cid)
+                if not path or not path.exists():
+                    self._send(404, "text/plain", b"not ready")
+                    return
+                data = path.read_bytes()
+                size = len(data)
+                ctype = "audio/mpeg" if path.suffix == ".mp3" else "audio/mp4"
+                m = re.fullmatch(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
+                if m and (m.group(1) or m.group(2)):
+                    if m.group(1):
+                        start = int(m.group(1))
+                        end = min(int(m.group(2)) if m.group(2) else size - 1, size - 1)
+                    else:   # suffix range: the last N bytes
+                        start = max(0, size - int(m.group(2)))
+                        end = size - 1
+                    if start >= size or start > end:
+                        self._send(416, "text/plain", b"", {"Content-Range": f"bytes */{size}"})
+                        return
+                    self._send(206, ctype, data[start:end + 1], {
+                        "Content-Range": f"bytes {start}-{end}/{size}",
+                        "Accept-Ranges": "bytes",
+                    })
+                else:
+                    self._send(200, ctype, data, {"Accept-Ranges": "bytes"})
+                return
+            self._send(404, "text/plain", b"not found")
+
+        def do_POST(self):
+            from urllib.parse import urlparse, parse_qs
+            route = urlparse(self.path)
+            if not self._host_ok():
+                self._send(421, "text/plain", b"wrong host")
+                return
+            if not self._token_ok(route.query):
+                self._send(403, "text/plain", b"missing or wrong token")
+                return
+            if route.path == "/upload":
+                raw = self._body(MAX_UPLOAD)
+                if not raw:
+                    self._send(413, "text/plain", b"file too large or empty")
+                    return
+                q = parse_qs(route.query)
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                with upload_lock:
+                    attach_dir.mkdir(parents=True, exist_ok=True)
+                    files = [p for p in attach_dir.iterdir() if p.is_file()]
+                    if len(files) >= MAX_FILES or sum(p.stat().st_size for p in files) + len(raw) > MAX_TOTAL:
+                        self._send(507, "text/plain", b"too many attachments for one sheet")
+                        return
+                    name = attachment_name((q.get("card") or ["card"])[0], (q.get("name") or [""])[0],
+                                           ctype, {p.name for p in files})
+                    target = attach_dir / name
+                    target.write_bytes(raw)
+                body = json.dumps({"path": str(target.resolve()), "name": target.name}).encode()
+                self._send(200, "application/json", body)
+                return
+            raw = self._body(1024 * 1024)
+            try:
+                data = json.loads(raw) if raw else None
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                self._send(400, "text/plain", b"expected a JSON object")
+                return
+            if route.path == "/upload-remove":
+                name = data.get("name")
+                if isinstance(name, str) and name and "/" not in name and "\\" not in name and not name.startswith("."):
+                    target = attach_dir / name
+                    if target.is_file():
+                        target.unlink()
+                self._send(200, "application/json", b'{"ok": true}')
+                return
+            if route.path == "/request-edit":
+                cid = str(data.get("card_id") or "__general").strip() or "__general"
+                if data.get("dismiss"):
+                    with pending_lock:
+                        pending.pop(cid, None)
+                    self._send(200, "application/json", b'{"ok": true}')
+                    return
+                text = str(data.get("text") or "").strip()
+                shots = [f for f in (own_attachment(x) for x in (data.get("attachments") or [])) if f]
+                if not text and not shots:
+                    self._send(400, "text/plain", b"empty request")
+                    return
+                with pending_lock:
+                    pending[cid] = text or "(attachments only)"
+                record = {"ts": time.time(), "card_id": cid, "text": text}
+                if shots:
+                    record["attachments"] = shots
+                try:
+                    with open(requests_path, "a") as f:
+                        f.write(json.dumps(record) + "\n")
+                except OSError:
+                    self._send(500, "text/plain", b"could not record request")
+                    return
+                self._send(200, "application/json", b'{"ok": true}')
+                return
+            if route.path != "/submit":
+                self._send(404, "text/plain", b"")
+                return
+            args.out.write_text(json.dumps(clean_answers(data), indent=2))
+            self._send(200, "application/json", b'{"ok": true}')
+            threading.Timer(0.5, server.shutdown).start()
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    url = f"http://{args.public_host or args.host}:{server.server_address[1]}/"
+    print(f"Review cards at {url}", flush=True)
+    print(f"Edit requests land in {requests_path}", flush=True)
+    print(f"Attachments land in {attach_dir}", flush=True)
+    if args.open:
+        webbrowser.open(url)
+    server.serve_forever()
+    executor.shutdown(wait=False)
+    print(f"Comments written to {args.out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

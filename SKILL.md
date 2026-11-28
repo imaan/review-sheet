@@ -1,0 +1,83 @@
+---
+name: review-sheet
+description: Use when presenting multiple items for the user's reaction in one pass (design sections, brief drafts, plans, option sets, feedback to work through) or when the user asks to comment on things in a UI. A list of several points in chat makes the user answer everything at once. This replaces it with one card per point, narrated, with buttons, notes and attachments, on a computer or a phone.
+---
+
+# Review Sheet
+
+## Overview
+
+Turn several things that need the user's reaction into a local web page of cards. Each card holds one point. It is read aloud, the user presses a button if they want something other than "carry on", adds a note, a photo or a file if they want, and moves on. When they press Send, their answers land in a JSON file that you read back. One place to answer each point, and no wall of text in chat.
+
+Two variants with the same input and output files:
+
+- Card mode, `serve_review_cards.py`, is the default. One card per screen, narration, live reload, highlighted changes, edit requests mid-review and attachments. Keyboard-first on a computer and touch-first on a phone.
+- Scroll mode, `serve_review.py`, is one plain scrolling page. Use it only if the user asks or narration would be unwelcome.
+
+## When to use
+
+- A design, brief, plan or set of options has two or more items that each need the user's reaction.
+- The user asked to comment on things in a UI.
+- Not for a single question (just ask it) and not for documents meant for other people (write the document, then use a sheet to review it).
+
+## The round loop
+
+1. Write the items JSON in a scratch folder. Each item has `id`, `heading`, `body` (HTML) and an optional `ask` (one short question). Every question you want answered goes in an `ask`, never in chat.
+2. Launch the server as the foreground command of its own background task.
+   `python3 ~/.claude/skills/review-sheet/serve_review_cards.py items.json --out round1.json --open`
+   If the user reads on a phone (their instructions may say so) and uses Tailscale, add `--phone`. The server then listens on the computer's Tailscale address and prints its Tailscale name, so one link opens on both. Give the user that link. `--host` and `--public-host` cover other setups.
+   Never start the server with `&` inside a compound command. The wrapper exits, the server is orphaned and you never hear when the user sends.
+3. Straight after launching, watch the edit-requests file (`<items stem>.edit-requests.jsonl`, printed at startup). Create it with `touch` first, then run `tail -n 0 -f <that file>` under a persistent Monitor. This is how edit requests reach you while the user is still reviewing.
+4. Tell the user the sheet is open and end your turn. Do not repeat the items in chat.
+5. While the sheet is open, change it by editing the same items JSON file. The page reloads the content within two seconds and plays a soft ding. Verdicts, notes, attachments, the current card and playing audio all survive, and only cards whose text changed get new narration. Adding or removing cards does one clean page reload with everything restored.
+6. The server exits when the user presses Send. Read the out file. Each item has a `verdict` (`good`, `iterate`, `change` or `drop`) and a `comment`, and there is a `general` comment. An item may carry `attachments` and the file may carry `general_attachments`, both lists of absolute file paths stored in `<out stem>.attachments/`. Open every attachment before acting on its comment, because the photo or file is usually the point.
+7. Act on every comment, using what each verdict means.
+   - `iterate` is the default. A card the user did not touch sends as iterate, which means the card stands and you should develop it further next round.
+   - `good` means done. Nothing more is wanted, and the notes box is disabled for it.
+   - `change` means the item stays but needs to be fundamentally different.
+   - `drop` means it goes.
+8. Later rounds show only what changed. Write the next round's items as just the cards that changed, plus any card a change ripples into. Never serve untouched, already approved cards again. Keep the same items file path across rounds (the change highlighting is keyed by it) and give each round a new `--out` (round2.json, round3.json).
+9. When a round comes back all good, fold the approved copy back into whatever the sheet was drafted from, so the two cannot drift apart.
+
+## Edit requests during a review
+
+The pencil button (or the `e` key) opens a panel where the user asks for a change to the current card, or a general change from the first or last card. They can attach files to the request too. The request is added to the edit-requests file as a line `{ts, card_id, text, attachments}` and the card locks with a banner while the user keeps reviewing the others.
+
+On each request, open any attachments, then apply the edit to the items JSON straight away. The reload dings, highlights the change and unlocks the card. Never answer an edit request only in chat, because the user is looking at the sheet. If no change is needed, say why in chat and tell them to press Dismiss on the banner. A `card_id` of `__general` locks nothing, so apply it wherever it belongs.
+
+## Highlighted changes
+
+Anything changed since the version the user last saw is highlighted in amber, block by block, across reloads and new rounds. Headings and asks are highlighted too. This is why serving a changed card again is cheap, since the user only reads the amber.
+
+## Attachments
+
+Every card, the last card and the edit panel have an attach button. On a phone it opens the camera, the photo library or files. On a computer the user can also paste a screenshot into a notes box or drop files on the card. Photos are shrunk to 2000 pixels on the long side. Files up to 50 MB are kept with their original names.
+
+## On a phone
+
+Touch devices get large Back and Next buttons (Next becomes Send on the last card) and swiping between cards. Each card scrolls as one column, image grids stack, and the edit panel opens from the bottom of the screen. Progress is saved on every change, so a tab the phone reloads in the background comes back where it was. Adding `?touch=1` to the link forces touch mode for testing on a computer.
+
+## Keys on a computer
+
+- Space plays or pauses. A and S go back or ahead five seconds. Comma and full stop make it slower or faster.
+- Arrows or J and K move between cards. Enter goes to the next card and sends from the last one.
+- G, C and D set good, change or drop. The same key again clears it. There is no key for iterate because it is the default.
+- N goes to the notes box and Escape leaves it. Shortcuts do nothing while typing.
+- E opens the edit panel. Cmd+Enter sends the request and Escape closes it.
+
+## Writing the cards
+
+- Plain English that a smart fifteen-year-old can follow. Swap jargon for plain words rather than defining it. Use complete sentences everywhere.
+- Put the plain statement and the ask first (these are narrated). Put dense detail in `<div class="evidence no-audio">` below it, which shows on screen but is never read aloud.
+- A term that names a specific thing (a person, a document, a product) can get `<span class="lookup" data-info="plain explanation">term</span>`. It shows a dotted underline and a small popover when tapped, and is never read aloud.
+- Write for the ear. Say "nine days ago" or "this Wednesday" instead of raw dates.
+- Pictures help. Bodies are HTML, so use `<img>` tags or inline SVG. Grids stack on a phone automatically.
+
+## Narration
+
+Each card's narration (heading, body without `no-audio` blocks, and ask) is made in the background when the server starts. The page opens at once and shows a generating state until it is ready. Audio is cached by its text, so unchanged cards are instant next time. It uses edge-tts through `uvx` (free, needs a network connection), then the macOS `say` voice. If neither works, the page reads the card with the browser's own voice. Set `REVIEW_SHEET_TTS=browser` to skip recorded narration entirely.
+
+## When things go wrong
+
+- The user may close the tab without sending. Their progress is saved in the browser, so reopening the same link restores it. If the background task never exits, ask once, then stop it.
+- The server stops if the computer sleeps (no out file). Send then falls back to copying the answers to the clipboard for pasting into the session, so nothing is lost.

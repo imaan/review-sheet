@@ -1,0 +1,35 @@
+{
+  "title": "Morning commute film, round 1",
+  "intro": "<style>.frames{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}.frames figure{margin:0}.frames svg{width:100%;display:block;border-radius:8px}.frames figcaption{font-size:13px;color:var(--muted);margin-top:4px}</style><p>Five cards about your two minute film. Each one is a single decision. Listen, press a button if you want something other than carrying on, and add a note or a photo whenever it helps.</p>",
+  "items": [
+    {
+      "id": "opening",
+      "heading": "Open on the walk to the station, not the alarm",
+      "body": "<p>Most commute films start with an alarm clock. Starting outside, as the light comes up, gets the audience into the world faster and saves fifteen seconds.</p><div class='frames'><figure><svg viewBox='0 0 160 90' role='img' aria-label='1. Dawn over the estate'><rect width='160' height='90' fill='#3b4a5a'/><rect width='160' height='48' fill='#f2b880'/><rect x='20' y='40' width='14' height='30' fill='#1f2a36'/><rect x='60' y='30' width='20' height='40' fill='#1f2a36'/><circle cx='130' cy='22' r='9' fill='#ffe3b0'/></svg><figcaption>1. Dawn over the estate</figcaption></figure><figure><svg viewBox='0 0 160 90' role='img' aria-label='2. Alone on the platform'><rect width='160' height='90' fill='#2d2d34'/><rect width='160' height='48' fill='#55606e'/><rect x='10' y='52' width='140' height='6' fill='#c9c3b6'/><rect x='70' y='30' width='12' height='26' rx='3' fill='#e0a46a'/></svg><figcaption>2. Alone on the platform</figcaption></figure><figure><svg viewBox='0 0 160 90' role='img' aria-label='3. The train arrives'><rect width='160' height='90' fill='#1d2430'/><rect width='160' height='48' fill='#3a4658'/><rect x='18' y='24' width='124' height='44' rx='6' fill='#8fa3b8'/><rect x='30' y='32' width='20' height='16' fill='#f4e7c7'/><rect x='60' y='32' width='20' height='16' fill='#f4e7c7'/><rect x='90' y='32' width='20' height='16' fill='#f4e7c7'/></svg><figcaption>3. The train arrives</figcaption></figure><figure><svg viewBox='0 0 160 90' role='img' aria-label='4. A stranger's face'><rect width='160' height='90' fill='#40362e'/><rect width='160' height='48' fill='#d9cbb4'/><circle cx='80' cy='40' r='16' fill='#b5835a'/><rect x='66' y='56' width='28' height='30' rx='6' fill='#6b4f3a'/></svg><figcaption>4. A stranger's face</figcaption></figure></div><div class='evidence no-audio'>The four frames are a rough storyboard for the first twenty seconds.</div>",
+      "ask": "Start outside, or keep the alarm?"
+    },
+    {
+      "id": "voice",
+      "heading": "No voiceover",
+      "body": "<p>The film works without anyone explaining it. Sound from the street and the train carries the mood, and the one line of dialogue lands harder in the quiet.</p>",
+      "ask": "Happy to drop the voiceover?"
+    },
+    {
+      "id": "stranger",
+      "heading": "The stranger is the turn",
+      "body": "<p>Halfway through, a stranger on the train recognises your main character. They never say how. That small mystery is what people will talk about afterwards.</p>",
+      "ask": "Does the stranger feel right, or too much?"
+    },
+    {
+      "id": "ending",
+      "heading": "End before they arrive",
+      "body": "<p>Cut to black as the doors open at their stop. We never see the office. The film is about the journey, so it ends while they are still in it.</p>"
+    },
+    {
+      "id": "shoot",
+      "heading": "Shoot it over two mornings",
+      "body": "<p>Two early mornings cover every location. The first is the estate and the platform, the second is the train, which needs permission from the operator.</p><div class='evidence no-audio'>Permission usually takes two to three weeks, so ask now.</div>",
+      "ask": "Can you do two mornings next month?"
+    }
+  ]
+}
