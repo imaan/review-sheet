@@ -1865,6 +1865,7 @@ function send() {
 var waitStarted = 0, waitTimer = null, waitBusy = false;
 /* A button under the spinner that lists what was sent this round. */
 function addSentAnswers() {
+  if (!HUB) return;   /* a sheet on its own stops its server after Send, so there is nothing to ask */
   var done = document.querySelector('.done');
   if (!done || done.querySelector('.showsent')) return;
   var btn = document.createElement('button');
@@ -2012,7 +2013,7 @@ function showFinished() {
     '<div class="done"><div class="tick rest" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>' +
     '<h2>That’s everything</h2><p class="next">Claude has finished this review. You can close this page.</p></div>';
   /* Not done after all? A note reopens the thread and goes straight to the session. */
-  document.querySelector('.done').appendChild(noteForm('Not done? Continue this thread', 'Continue', function () {
+  if (HUB) document.querySelector('.done').appendChild(noteForm('Not done? Continue this thread', 'Continue', function () {
     finished = false; showSentElsewhere();
   }));
   var pb = document.getElementById('pbar'); if (pb) pb.querySelector('b').style.width = '100%';
@@ -3211,7 +3212,8 @@ def make_handler(cfg):
             if _host_name(host).strip("[]") in ("localhost", "127.0.0.1", "::1") or cfg.host.startswith("127."):
                 body = {"url": None}
             else:
-                link = f"{cfg.scheme}://{host}{base}/?t={cfg.token}"
+                scheme = "http" if ":" in host.rsplit("]", 1)[-1] else cfg.scheme   # an address with a port is plain http
+                link = f"{scheme}://{host}{base}/?t={cfg.token}"
                 body = {"url": link, "svg": qr_svg(link)}
             self._send(200, "application/json", json.dumps(body).encode())
 
@@ -3465,11 +3467,17 @@ class Hub:
         self.push_path = hub_dir() / "push.json"
         self.subs = read_session(self.push_path).get("subs", [])
 
+    PUSH_HOSTS = re.compile(r"^(fcm\.googleapis\.com|([a-z0-9-]+\.)*push\.apple\.com|([a-z0-9-]+\.)*push\.services\.mozilla\.com|"
+                            r"([a-z0-9-]+\.)*notify\.windows\.com)$")
+
     def subscribe(self, sub):
-        if not isinstance(sub, dict) or not str(sub.get("endpoint", "")).startswith("https://"):
-            return False
+        from urllib.parse import urlparse
+        endpoint = str((sub or {}).get("endpoint", "")) if isinstance(sub, dict) else ""
+        u = urlparse(endpoint)
+        if u.scheme != "https" or not self.PUSH_HOSTS.match(u.hostname or "") or len(endpoint) > 2000:
+            return False   # only real push services, never an arbitrary address
         with self.lock:
-            self.subs = [s for s in self.subs if s.get("endpoint") != sub["endpoint"]] + [{"endpoint": sub["endpoint"]}]
+            self.subs = ([s for s in self.subs if s.get("endpoint") != endpoint] + [{"endpoint": endpoint}])[-10:]
             write_session(self.push_path, {"subs": self.subs})
         return True
 
@@ -3479,7 +3487,10 @@ class Hub:
             if not self.subs:
                 return
             d, public = vapid_keys()
-            dead = [s["endpoint"] for s in list(self.subs) if send_push(s, d, public) in (404, 410)]
+            subs = list(self.subs)
+            with ThreadPoolExecutor(max_workers=max(1, len(subs))) as pool:
+                codes = list(pool.map(lambda sub: send_push(sub, d, public), subs))
+            dead = [sub["endpoint"] for sub, code in zip(subs, codes) if code in (401, 403, 404, 410)]
             if dead:
                 with self.lock:
                     self.subs = [s for s in self.subs if s["endpoint"] not in dead]
@@ -3501,6 +3512,8 @@ class Hub:
                       on_submit=self.answered, on_note=self.noted, session_alive=lambda: self.session_alive(tid))
         spec = sheet.state["spec"]
         with self.lock:
+            prior = self.threads.get(tid) or {}
+            repost = prior.get("out") == str(Path(out).resolve()) and prior.get("state") in ("interrupted", "waiting")
             t = self.threads.setdefault(tid, {"id": tid, "created": time.time(), "history": []})
             t.update(items_file=str(Path(items_file).resolve()), out=str(Path(out).resolve()),
                      title=spec.get("title", ""), source=sheet.source(), colour=sheet.colour(),
@@ -3511,7 +3524,8 @@ class Hub:
                                   for i in spec["items"]])[:12000]
             self.sheets[tid] = sheet
             self.save()
-        self.notify()
+        if not repost:   # the same round posted again after a restart is not news
+            self.notify()
         return tid, sheet
 
     def answered(self, sheet, answers):
@@ -3555,14 +3569,20 @@ class Hub:
                 self.save()
 
     def continue_thread(self, tid, text):
-        """A note on a thread whose sheet is no longer loaded (after a hub restart)."""
+        """A note on a thread whose sheet is no longer loaded (after a hub restart).
+        Returns None when its session has closed or its files are gone."""
+        if not self.session_alive(tid):
+            return None
         with self.lock:
             t = self.threads.get(tid)
             if not t or not t.get("items_file"):
                 return False
             items = Path(t["items_file"])
-            with open(items.with_name(items.stem + ".edit-requests.jsonl"), "a") as f:
-                f.write(json.dumps({"ts": time.time(), "card_id": "__note", "text": text}) + "\n")
+            try:
+                with open(items.with_name(items.stem + ".edit-requests.jsonl"), "a") as f:
+                    f.write(json.dumps({"ts": time.time(), "card_id": "__note", "text": text}) + "\n")
+            except OSError:
+                return None
             if t.get("state") == "finished":
                 t.update(state="working", updated=time.time())
             self.save()
@@ -3638,6 +3658,7 @@ def run_hub(args, parser):
     admin = saved.get("admin") if len(saved.get("admin", "")) >= 16 else secrets.token_urlsafe(24)
     port = args.port or saved.get("port") or 0
     executor = ThreadPoolExecutor(max_workers=3)
+    vapid_keys()   # made once here, so two first notifications cannot race to create it
     hub = Hub(token, admin, executor)
     cfg = _Cfg(host=args.host, token=token, allowed_hosts=allowed_hosts_for(args.host, args.public_host))
 
@@ -3727,8 +3748,11 @@ def run_hub(args, parser):
             return True
         if route_.path == "/api/continue":
             text = str(data.get("text") or "").strip()[:20000]
-            ok = bool(text) and hub.continue_thread(str(data.get("id", "")), text)
-            h._send(200 if ok else 400, "application/json", json.dumps({"ok": ok}).encode())
+            ok = hub.continue_thread(str(data.get("id", "")), text) if text else False
+            if ok is None:
+                h._send(410, "application/json", json.dumps({"ok": False, "error": "That session has closed, so nothing can reach it. Start it again from its terminal."}).encode())
+            else:
+                h._send(200 if ok else 400, "application/json", json.dumps({"ok": ok}).encode())
             return True
         if route_.path == "/api/forget":
             hub.forget(str(data.get("id", "")))
@@ -3784,6 +3808,8 @@ def run_hub(args, parser):
                 raise
             time.sleep(0.25)
     if server is None:
+        if args.secure:   # Tailscale forwards to this exact port; moving would break the secure link silently
+            sys.exit(f"Port {port} is busy, so the hub cannot start on the address Tailscale forwards to.")
         server = ThreadingHTTPServer((args.host, 0), make_handler(cfg))
     server.daemon_threads = True
     port = server.server_address[1]
@@ -3793,7 +3819,15 @@ def run_hub(args, parser):
         # Tailscale's private HTTPS (tailscale serve) forwards only to this computer's own address,
         # so listen there too, then publish the hub at https://<this computer's Tailscale name>/.
         if args.host not in ("127.0.0.1", "localhost"):
-            local = ThreadingHTTPServer(("127.0.0.1", port), make_handler(cfg))
+            local = None
+            for _ in range(40):
+                try:
+                    local = ThreadingHTTPServer(("127.0.0.1", port), make_handler(cfg))
+                    break
+                except OSError:
+                    time.sleep(0.25)
+            if local is None:
+                sys.exit(f"Port {port} is busy on this computer's own address, which Tailscale HTTPS forwards to.")
             local.daemon_threads = True
             threading.Thread(target=local.serve_forever, daemon=True).start()
         # --install-hub sets up `tailscale serve`; it persists, and it cannot be set up from a login item.
@@ -3970,7 +4004,7 @@ def install_hub(args):
         argv += ["--port", str(args.port)]
     if args.secure:
         argv.append("--secure")
-    log = Path.home()
+    log = Path.home() / "Library" / "Logs" / "review-sheet-hub.log"
     port = args.port or read_session(hub_dir() / "keys.json").get("port")
     if args.secure and not port:
         port = 0
@@ -3982,7 +4016,7 @@ def install_hub(args):
         ts = shutil.which("tailscale") or "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
         res = subprocess.run([ts, "serve", "--bg", f"http://127.0.0.1:{port}"], capture_output=True, text=True, timeout=30)
         if res.returncode != 0:
-            print("Could not set up Tailscale HTTPS: " + (res.stderr or res.stdout).strip()[:300]) / "Library" / "Logs" / "review-sheet-hub.log"
+            print("Could not set up Tailscale HTTPS: " + (res.stderr or res.stdout).strip()[:300])
     import plistlib
     plist.parent.mkdir(parents=True, exist_ok=True)
     with open(plist, "wb") as f:

@@ -54,6 +54,10 @@ def main():
                 assert chk.returncode == 0, "hub script has a syntax error: " + chk.stderr.decode()[:300]
         assert get(f"{base}/api/threads")[0] == 403, "thread list served without the key"
         assert get(f"{base}/manifest.webmanifest")[0] == 403, "manifest served without the key"
+        bad = {"subscription": {"endpoint": "https://192.168.1.1/admin"}}
+        assert get(f"{base}/api/push/subscribe?t={token}", json.dumps(bad).encode())[0] == 400, "non-push address accepted"
+        ok = {"subscription": {"endpoint": "https://web.push.apple.com/abc"}}
+        assert get(f"{base}/api/push/subscribe?t={token}", json.dumps(ok).encode())[0] == 200, "real push service refused"
         man = json.loads(get(f"{base}/manifest.webmanifest?t={token}")[1])
         assert man["start_url"] == f"/?t={token}", "home screen app would open without its key"
         assert get(f"{base}/api/admin/post", b"{}")[0] == 403, "admin API open without the admin key"
