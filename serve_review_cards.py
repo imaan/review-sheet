@@ -3991,6 +3991,14 @@ def main():
     if not args.items_file:
         parser.error("an items file is needed")
     info = None if args.standalone else read_hub_info()
+    plist = Path.home() / "Library" / "LaunchAgents" / "co.review-sheet.hub.plist"
+    if info is None and not args.standalone and plist.exists():
+        # The hub is installed but not answering yet (restarting, or the computer just woke). Give it a moment.
+        for _ in range(60):
+            time.sleep(0.25)
+            info = read_hub_info()
+            if info:
+                break
     if args.finish:
         if info:
             ok = hub_request(info, "POST", "/api/admin/finish", {"items_file": str(args.items_file.resolve())}).get("ok")
