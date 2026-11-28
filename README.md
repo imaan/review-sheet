@@ -75,6 +75,16 @@ python3 ~/.claude/skills/review-sheet/serve_review_cards.py --install-hub --lan
 
 This starts the hub now and at every login (macOS). Use `--phone` in place of `--lan` to reach it over Tailscale. Sessions need no changes. When a hub is running, a sheet goes to the hub instead of starting its own server. `--uninstall-hub` stops it.
 
+## The Claude app, Codex and other MCP clients
+
+`mcp_server.py` lets any MCP client send sheets to the hub and read the answers, including the Claude desktop app, which has no terminal. It offers three tools: send a sheet, wait for the answers, and finish a review. Add it to the client's MCP settings, for example in the Claude desktop app's `claude_desktop_config.json`:
+
+```json
+{"mcpServers": {"review-sheet": {"command": "python3", "args": ["/Users/you/.claude/skills/review-sheet/mcp_server.py"]}}}
+```
+
+The hub must be running. Attachments come back as file paths on the computer running the hub.
+
 ## What the buttons mean
 
 - Good as is. Done, leave it exactly as it is.
@@ -97,7 +107,7 @@ Add `--lan` to open it on your phone over your Wi-Fi, or `--phone` to open it ov
 
 `SKILL.md` is what Claude reads. It covers the round-by-round process, how to read the answers and how to write cards that are easy to listen to.
 
-Run `python3 tests/smoke_test.py` and `python3 tests/hub_test.py` to check everything works on your machine. The web demo in `docs/` is the same page with a small stand-in for the server, built by `python3 tools/build_demo.py`.
+Run `python3 tests/smoke_test.py`, `python3 tests/hub_test.py` and `python3 tests/mcp_test.py` to check everything works on your machine. The web demo in `docs/` is the same page with a small stand-in for the server, built by `python3 tools/build_demo.py`.
 
 ## Privacy
 
