@@ -18,9 +18,10 @@ When Claude has several things it needs your reaction to (ideas, feedback, a pla
 
 - One point per card, so you answer each one properly and nothing gets lost.
 - Every card is read aloud in a natural voice, with play, pause, skip and speed controls.
-- Four answers per card. Keep going is already picked, so you only press when you want something else (good as is, change or drop), and a line under the buttons says what your choice will do.
+- Three buttons, good, change and drop. Pressing nothing means keep going, so you only press when you want something else, and a line under the buttons says what your choice will do.
 - Attach photos, screenshots or files to any card. On a phone that opens the camera or your photo library. On a computer you can paste a screenshot or drop a file.
 - Ask for an edit to one card while you keep reviewing the others. Claude changes it while you read, the page updates in place, and the changed part is highlighted.
+- Each sheet opens on a cover in its project's colour, so with several threads going you know which one this is. A reminder of where things stand is one tap away.
 - Each new round shows only the cards that changed, at the same link. Leave the page open after you send and the next round appears by itself.
 - To move to your phone, press Phone and point the camera at the QR code.
 - Works on a phone with big buttons and swiping, and on a computer from the keyboard.
@@ -64,10 +65,10 @@ Use `--phone` in place of `--lan` if you use Tailscale and want the link to work
 
 ## What the buttons mean
 
-- Keep going. Already selected on every card. Claude develops it further next round.
 - Good as is. Done, leave it exactly as it is.
 - Change. Keep the idea but make it fundamentally different.
 - Drop. Get rid of it.
+- No button. Keep going, Claude develops it further next round.
 
 ## Try it without Claude
 

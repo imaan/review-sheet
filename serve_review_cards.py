@@ -694,7 +694,7 @@ main {
 .verdicts label.v-drop:has(input:checked) { border-color: var(--drop); color: #fff; background: var(--drop); }
 textarea:disabled { opacity: 0.45; cursor: not-allowed; }
 textarea {
-  width: 100%; min-height: 58px; border: 1px solid var(--border);
+  width: 100%; min-height: 128px; max-height: 50vh; border: 1px solid var(--border);
   border-radius: 8px; padding: 10px 12px; background: var(--bg);
   color: var(--fg); font: inherit; font-size: 15px; resize: vertical;
 }
@@ -761,21 +761,27 @@ footer .k {
 }
 footer .k-note { color: #0E7C86; margin-left: 6px; }
 footer#legend { display: none; }
-/* Title card: the first thing a reader sees, distinct from the cards that follow. */
-.card[data-kind="intro"] .card-frame { padding-top: 34px; }
-.card[data-kind="intro"] .eyebrow { font-size: 13px; color: var(--muted); letter-spacing: .02em; margin-bottom: 10px; }
-.card[data-kind="intro"] .eyebrow:empty { display: none; }
-.card[data-kind="intro"] .eyebrow b { font-weight: var(--fw-semibold); color: var(--fg); }
-.card[data-kind="intro"] h2 { font-size: 30px; line-height: 1.2; letter-spacing: -.01em; text-wrap: balance; margin-bottom: 14px; }
-.card[data-kind="intro"] .meta { font-size: 14px; color: var(--muted); margin: 4px 0 18px; font-variant-numeric: tabular-nums; }
-.howto { list-style: none; margin: 0 0 8px; padding: 14px 16px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; display: grid; gap: 8px; font-size: 15px; }
-.howto li { display: grid; grid-template-columns: 22px 1fr; gap: 8px; align-items: start; }
-.howto li span { width: 22px; height: 22px; border-radius: 50%; background: var(--card); border: 1px solid var(--border); font-size: 12px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 1px; }
-.card[data-kind="intro"] .card-tools { display: flex; align-items: center; gap: 12px; }
-.card[data-kind="intro"] .card-tools .audiorow { margin-bottom: 0; flex: 1; min-width: 0; }
-.card-tools .startrow { display: flex; justify-content: flex-end; margin-left: auto; }
-.card-tools .start { background: var(--accent); color: #fff; border: 0; border-radius: 8px; font: inherit; font-size: 16px; min-height: 44px; padding: 0 28px; cursor: pointer; transition-property: transform, background-color; transition-duration: .15s; }
-.touch .card-tools .startrow { display: none; }
+/* Title card: a cover in the project's own colour, so the thread is recognisable at a glance.
+   The reminder of where things stand stays folded away until asked for. */
+.card[data-kind="intro"] .card-frame { background: var(--project); border-color: var(--project); color: #fff; padding: 0; overflow: hidden; }
+.cover { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding: clamp(28px, 6vh, 64px) clamp(24px, 6vw, 72px); }
+.cover .eyebrow { font-size: 15px; opacity: .8; letter-spacing: .02em; }
+.cover .eyebrow:empty { display: none; }
+.cover .eyebrow b { font-weight: var(--fw-semibold); opacity: 1; }
+.card .cover h2 { font-size: clamp(32px, 5.4vw, 60px); line-height: 1.08; letter-spacing: -.02em; text-wrap: balance; margin: auto 0 18px; max-width: 16em; }
+.cover .count { font-size: 16px; opacity: .8; font-variant-numeric: tabular-nums; }
+.cover .bottom { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: auto; padding-top: 28px; }
+.cover details { max-width: 40em; }
+.cover summary { cursor: pointer; list-style: none; font-size: 15px; opacity: .85; display: inline-flex; align-items: center; gap: 8px; min-height: 44px; }
+.cover summary::-webkit-details-marker { display: none; }
+.cover summary::before { content: "+"; width: 22px; height: 22px; border-radius: 50%; border: 1px solid rgba(255,255,255,.5); display: inline-flex; align-items: center; justify-content: center; font-size: 15px; }
+.cover details[open] summary::before { content: "−"; }
+.cover .recap { font-size: 16px; line-height: 1.55; opacity: .92; padding: 4px 0 8px; }
+.cover .recap a { color: #fff; }
+.cover .start { background: #fff; color: var(--project); border: 0; border-radius: 10px; font: inherit; font-size: 17px; font-weight: var(--fw-semibold); min-height: 48px; padding: 0 30px; cursor: pointer; transition-property: transform; transition-duration: .15s; }
+.touch .cover .start { display: none; }
+.cover .start:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+#pbar b { background: var(--project, var(--accent)); }
 /* Auto-play switch in the audio row. */
 .audiorow .autoplay { font-size: 13px; color: var(--muted); }
 .audiorow .autoplay[aria-pressed="true"] { color: var(--fg); }
@@ -788,11 +794,6 @@ footer#legend { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .done .spinner { animation: pulse 1.6s ease-in-out infinite; } }
 .done .tick.rest { background: var(--fg); }
-/* Computers: a card is as tall as its content, not the whole window. */
-@media (min-width: 641px) {
-  html:not(.touch) .card-frame { flex: 0 1 auto; }
-  html:not(.touch) .card-scroll { flex: 0 1 auto; }
-}
 html.keys-on footer#legend { display: flex; }
 #keysbtn[aria-pressed="true"] { color: var(--fg); background: var(--bg); }
 .touch #keysbtn { display: none; }
@@ -804,10 +805,7 @@ html.keys-on footer#legend { display: flex; }
 .done .waiting i { width: 8px; height: 8px; border-radius: 50%; background: var(--iter); animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .done .waiting i { animation: none; } }
-@media (max-width: 640px), (hover: none) and (pointer: coarse) {
-  .verdicts { display: grid; grid-template-columns: 1fr 1fr; }
-  .verdicts .vhint { grid-column: 1 / -1; }
-}
+
 #phonedlg { border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px 18px; max-width: 340px; width: calc(100% - 32px); background: var(--card); color: var(--fg); box-shadow: 0 20px 50px rgba(32,36,42,.18); text-align: center; }
 #phonedlg::backdrop { background: rgba(26,26,26,.28); }
 #phonedlg h3 { margin: 0 0 4px; font-size: 18px; font-weight: var(--fw-semibold); }
@@ -1606,17 +1604,16 @@ function setVerdict(value) {
   if (card.getAttribute('data-kind') !== 'item') return;
   var input = card.querySelector('input[value="' + value + '"]');
   if (!input) return;
-  if (input.checked && value !== 'iterate') card.querySelector('input[value="iterate"]').checked = true;
-  else input.checked = true;
+  input.checked = !input.checked;
   syncNotes();
   saveState();
 }
 
 var VERDICT_HINTS = {
-  iterate: 'Claude keeps developing this next round.',
-  good: 'Done. Claude leaves it exactly as it is.',
-  change: 'Claude keeps the idea but makes it very different.',
-  drop: 'Claude removes it.'
+  iterate: '',
+  good: 'Done. Claude leaves it exactly as it is. Tap again to undo.',
+  change: 'Claude keeps the idea but makes it very different. Tap again to undo.',
+  drop: 'Claude removes it. Tap again to undo.'
 };
 function syncNotes() {
   cards.forEach(function (c) {
@@ -1690,7 +1687,7 @@ function refreshCards() {
     var introCard = document.querySelector('.card[data-kind="intro"]');
     if (introCard) {
       var ih = introCard.querySelector('h2'); if (ih) ih.textContent = data.title;
-      var ib = introCard.querySelector('.body'); if (ib) ib.innerHTML = data.intro;
+      var ib = introCard.querySelector('.recap'); if (ib) ib.innerHTML = (data.recap || '') + (data.intro || '');
     }
     hideLookup();
     updateLegend();
@@ -1887,7 +1884,7 @@ document.getElementById('main').addEventListener('click', function (e) {
     syncAutoplay();
     return;
   }
-  if (e.target.closest && e.target.closest('.card-tools .start')) { gestured = true; show(idx + 1, true); }
+  if (e.target.closest && e.target.closest('.cover .start')) { gestured = true; show(idx + 1, true); }
 });
 syncAutoplay();
 syncNotes();
@@ -1909,6 +1906,13 @@ function showFinished() {
   var tb = document.getElementById('touchbar'); if (tb) tb.remove();
   try { localStorage.removeItem(STATE_KEY); } catch (err) {}
 }
+
+document.getElementById('main').addEventListener('input', function (e) {
+  var ta = e.target;
+  if (!ta || ta.tagName !== 'TEXTAREA') return;
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(ta.scrollHeight + 2, window.innerHeight * 0.5) + 'px';
+});
 
 /* Keyboard shortcuts: hidden by default so a first-time reader sees only the card. */
 function toggleKeys(force) {
@@ -2009,9 +2013,9 @@ document.getElementById('main').addEventListener('click', function (e) {
   var label = e.target.closest ? e.target.closest('.verdicts label') : null;
   if (!label) return;
   var input = label.querySelector('input');
-  if (input && input.checked && input.value !== 'iterate') {
+  if (input && input.checked) {
     e.preventDefault();
-    label.parentNode.querySelector('input[value="iterate"]').checked = true;
+    input.checked = false;
     syncNotes(); saveState();
   }
 });
@@ -2074,20 +2078,14 @@ ATTACH_HTML = ('<div class="attach" data-key="__KEY__"><div class="thumbs"></div
 
 INTRO_CARD_TEMPLATE = """<section class="card" data-id="__intro" data-kind="intro">
 <div class="card-frame">
-<div class="card-scroll">
+<div class="cover">
 <div class="eyebrow">{eyebrow}</div>
 <h2>{title}</h2>
-<div class="body">{intro}</div>
-<div class="meta">{meta}</div>
-<ol class="howto">
-<li><span>1</span>Each card is one point, read aloud. Swipe or press Next to move on.</li>
-<li><span>2</span>Keep going is already picked. Choose something else only if you want to, and add a note or a photo if it helps.</li>
-<li><span>3</span>Press Send on the last card. Claude gets your answers straight away.</li>
-</ol>
+<div class="count">{meta}</div>
+<div class="bottom">
+{recap_html}
+<button class="start" type="button">Start</button>
 </div>
-<div class="card-tools">
-{audio_row}
-<div class="startrow"><button class="start" type="button">Start</button></div>
 </div>
 </div>
 </section>
@@ -2104,7 +2102,6 @@ ITEM_CARD_TEMPLATE = """<section class="card" data-id="{id}" data-kind="item">
 <div class="card-tools">
 {audio_row}
 <div class="verdicts" role="radiogroup" aria-label="Your answer">
-<label class="v-iter"><input type="radio" name="verdict-{id}" value="iterate" checked>Keep going</label>
 <label class="v-good"><input type="radio" name="verdict-{id}" value="good">Good as is</label>
 <label><input type="radio" name="verdict-{id}" value="change">Change</label>
 <label class="v-drop"><input type="radio" name="verdict-{id}" value="drop">Drop</label>
@@ -2146,6 +2143,19 @@ def script_json(value):
     return json.dumps(value).replace("</", "<\\/")
 
 
+def project_colour(spec):
+    """The sheet's colour: spec "color" if it is a #rrggbb value, else one derived from the thread's name,
+    so every sheet from the same project looks the same."""
+    import colorsys
+    c = str(spec.get("color") or "")
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", c):
+        return c
+    name = SHEET_LABEL["source"] or spec.get("title", "")
+    hue = int(hashlib.sha256(name.encode()).hexdigest()[:4], 16) / 65536
+    r, g, b = colorsys.hls_to_rgb(hue, 0.33, 0.48)
+    return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
+
+
 SHEET_LABEL = {"source": "", "round": ""}   # shown on the title card so the reader knows which thread this is
 
 
@@ -2158,12 +2168,14 @@ def build_page(spec, has_intro, narr=None):
         parts = [f"<b>{html.escape(SHEET_LABEL['source'])}</b>"] if SHEET_LABEL["source"] else []
         if SHEET_LABEL["round"]:
             parts.append(html.escape(SHEET_LABEL["round"]))
+        recap = "".join(x for x in (spec.get("recap", ""), spec.get("intro", "")) if x)
+        cards_html.append(f'<style>:root {{ --project: {project_colour(spec)}; }}</style>')
         cards_html.append(INTRO_CARD_TEMPLATE.format(
             eyebrow=" &middot; ".join(parts),
             title=html.escape(spec["title"]),
-            intro=spec.get("intro", ""),
             meta=f"{n} {'card' if n == 1 else 'cards'} &middot; about {minutes} {'minute' if minutes == 1 else 'minutes'}",
-            audio_row=AUDIO_ROW,
+            recap_html=(f'<details><summary>Where we left off</summary><div class="recap body">{recap}</div></details>'
+                        if recap else "<span></span>"),
         ))
     for item in spec["items"]:
         ask = item.get("ask", "")
@@ -2298,8 +2310,6 @@ def main():
         intro_text = strip_html(spec.get("intro", ""))
         has_intro = True   # every sheet opens on a title card
         narr = {}
-        if has_intro:
-            narr["__intro"] = (spec["title"].strip().rstrip(".") + ". " + intro_text).strip()
         for item in spec["items"]:
             narr[item["id"]] = narration_for(item)
         narr["__summary"] = (
@@ -2532,6 +2542,7 @@ def main():
                     "has_intro": state["has_intro"],
                     "narrations": state["narrations"],
                     "intro": spec_now.get("intro", ""),
+                    "recap": spec_now.get("recap", ""),
                     "items": [
                         {"id": i["id"], "heading": i["heading"],
                          "body": i["body"], "ask": i.get("ask", ""),
