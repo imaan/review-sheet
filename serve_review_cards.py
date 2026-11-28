@@ -3369,7 +3369,13 @@ def install_hub(args):
     if args.lan:
         argv.append("--lan")
     if args.phone:
-        argv.append("--phone")
+        # Look the Tailscale address up now. It stays the same for this computer, and the Tailscale command
+        # does not always answer from a login item. Until Tailscale is up the hub fails and launchd retries.
+        found = tailscale_address()
+        if not found:
+            print("Tailscale is not running, so --phone cannot be set up. Start Tailscale and try again.")
+            return
+        argv += ["--host", found[0], "--public-host", found[1]]
     if not (args.lan or args.phone) and args.host != "127.0.0.1":
         argv += ["--host", args.host]
     if args.public_host:
