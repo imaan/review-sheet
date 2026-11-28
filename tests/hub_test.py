@@ -51,6 +51,12 @@ for i, n in enumerate(names):
     hub.threads[str(i)] = {"source": n}
 assert len(set(colours)) == len(names), "two threads share a colour"
 assert hub.colour_for("review-sheet") == colours[0], "a thread's colour changed"
+fresh = s.Hub("t", "a", None)
+fresh.threads = {"x": {"source": "review-sheet"}}
+s.write_session(s.hub_dir() / "colours.json", {"review-sheet": 1})
+first = s.Hub.HUES[1]
+second = s.Hub.HUES[int(s.read_session(s.hub_dir() / "colours.json").get("other", -1))] if fresh.colour_for("other") else 0
+assert min(abs(first - second), 360 - abs(first - second)) >= 150, "a second thread got a colour close to the first"
 """
 
 

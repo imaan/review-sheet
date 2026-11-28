@@ -3502,9 +3502,9 @@ class Hub:
                     write_session(self.push_path, {"subs": self.subs})
         threading.Thread(target=run, daemon=True).start()
 
-    # Twelve hues far enough apart to tell at a glance. Each thread name keeps its colour for good, and a
-    # new name never takes a colour another thread in the inbox already has, while one is free.
-    HUES = [0, 30, 50, 90, 140, 170, 195, 215, 240, 270, 300, 330]
+    # Twelve evenly spaced hues. Each thread name keeps its colour for good, and a new name takes the hue
+    # furthest from the ones other threads in the inbox already have, so two threads never look alike.
+    HUES = list(range(0, 360, 30))
 
     def colour_for(self, name):
         import colorsys
@@ -3513,9 +3513,14 @@ class Hub:
             saved = read_session(path)
             if name not in saved:
                 taken = {saved.get(t.get("source")) for t in list(self.threads.values()) if t.get("source") != name}
+                taken = {int(i) for i in taken if i is not None}
                 start = int(hashlib.sha256(name.encode()).hexdigest()[:4], 16) % len(self.HUES)
                 order = [(start + i) % len(self.HUES) for i in range(len(self.HUES))]
-                saved[name] = next((i for i in order if i not in taken), start)
+
+                def gap(i):   # how far this hue sits from the nearest one already in the inbox
+                    return min((min(abs(self.HUES[i] - self.HUES[j]), 360 - abs(self.HUES[i] - self.HUES[j]))
+                                for j in taken), default=360)
+                saved[name] = max(order, key=gap)
                 write_session(path, saved)
             hue = self.HUES[int(saved[name]) % len(self.HUES)] / 360
         r, g, b = colorsys.hls_to_rgb(hue, 0.36, 0.5)
