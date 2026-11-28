@@ -82,6 +82,8 @@ def main():
         status, _ = get(f"{turl}/submit?t={token}&b={boot1}", json.dumps(answers).encode())
         assert status == 200
         assert "Comments written" in p1.stdout.read(), "client did not finish after Send"
+        sent = json.loads(get(f"{turl}/answers?t={token}")[1])
+        assert sent["sent"] and sent["items"][0]["comment"] == "Start on the platform clock", "sent answers not shown"
         assert json.loads(out1.read_text())["items"]["opening"]["verdict"] == "change"
         t = json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"][0]
         assert t["state"] == "working" and t["history"][-1]["answers"][0]["comment"] == "Start on the platform clock"

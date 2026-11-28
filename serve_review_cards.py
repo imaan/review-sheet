@@ -801,6 +801,12 @@ footer#legend { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .done .spinner { animation: pulse 1.6s ease-in-out infinite; } }
 .done .tick.rest { background: var(--fg); }
+.done .showsent { margin-top: 18px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; min-height: 40px; padding: 0 16px; font: inherit; font-size: 15px; color: var(--fg); cursor: pointer; }
+.sentlist { text-align: left; max-width: 34em; margin: 16px auto 0; display: grid; gap: 8px; }
+.sentlist[hidden] { display: none; }
+.sentrow { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; display: grid; gap: 2px; }
+.sentrow span { color: var(--muted); font-size: 14px; }
+.sentrow p { margin: 4px 0 0; }
 html.keys-on footer#legend { display: flex; }
 #keysbtn[aria-pressed="true"] { color: var(--fg); background: var(--bg); }
 .touch #keysbtn { display: none; }
@@ -1812,6 +1818,7 @@ function send() {
       '<div class="waiting" role="status"><span class="spinner" aria-hidden="true"></span><span>Claude is working on the next round</span></div>' +
       '<p class="next">Keep this page open and the next round appears here by itself. If Claude has finished, you can close it.</p></div>';
     sent = true;
+    addSentAnswers();
     if (typeof window.onReviewSent === 'function') window.onReviewSent(payload);
     else waitForNextRound();
     document.querySelector('.done .tally').textContent = line.charAt(0).toUpperCase() + line.slice(1);
@@ -1850,14 +1857,44 @@ function send() {
 
 /* After Send, the next round is served at this same address. Watch for a new server and open it. */
 var waitStarted = 0, waitTimer = null, waitBusy = false;
+/* A button under the spinner that lists what was sent this round. */
+function addSentAnswers() {
+  var done = document.querySelector('.done');
+  if (!done || done.querySelector('.showsent')) return;
+  var btn = document.createElement('button');
+  btn.type = 'button'; btn.className = 'showsent'; btn.textContent = 'Show what you sent';
+  var list = document.createElement('div'); list.className = 'sentlist'; list.hidden = true;
+  btn.addEventListener('click', function () {
+    if (!list.hidden) { list.hidden = true; btn.textContent = 'Show what you sent'; return; }
+    fetch(withT('/answers')).then(function (r) { return r.json(); }).then(function (a) {
+      var label = { good: 'Good as is', change: 'Change', drop: 'Drop', iterate: 'Keep going' };
+      list.innerHTML = '';
+      (a.items || []).forEach(function (it) {
+        var row = document.createElement('div'); row.className = 'sentrow';
+        var h = document.createElement('b'); h.textContent = it.heading;
+        var v = document.createElement('span'); v.textContent = (label[it.verdict] || it.verdict) + (it.files ? ', ' + it.files + (it.files === 1 ? ' file' : ' files') : '');
+        row.appendChild(h); row.appendChild(v);
+        if (it.comment) { var c = document.createElement('p'); c.textContent = it.comment; row.appendChild(c); }
+        list.appendChild(row);
+      });
+      if (a.general) { var g = document.createElement('div'); g.className = 'sentrow'; var gb = document.createElement('b'); gb.textContent = 'Anything else'; var gp = document.createElement('p'); gp.textContent = a.general; g.appendChild(gb); g.appendChild(gp); list.appendChild(g); }
+      if (!list.children.length) list.textContent = 'Nothing to show yet.';
+      list.hidden = false; btn.textContent = 'Hide what you sent';
+    }).catch(function () { list.textContent = 'Could not load your answers.'; list.hidden = false; });
+  });
+  done.appendChild(btn); done.appendChild(list);
+}
+
 /* This round was already sent, from another tab or device. Lock it and wait for the next round. */
 function showSentElsewhere() {
   sent = true;
   player.pause(); stopSpeech(); closeEditPanel();
   document.getElementById('main').innerHTML =
     '<div class="done"><div class="tick" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>' +
-    '<h2>Already sent</h2><p class="tally">These cards were answered on another screen.</p>' +
-    '<div class="waiting" role="status"><span class="spinner" aria-hidden="true"></span><span>Claude is working on the next round</span></div></div>';
+    '<h2>Sent to Claude</h2>' +
+    '<div class="waiting" role="status"><span class="spinner" aria-hidden="true"></span><span>Claude is working on the next round</span></div>' +
+    '<p class="next">Take five minutes. The next round appears here, and in your inbox, when it is ready.</p></div>';
+  addSentAnswers();
   var nav = document.querySelector('header .nav'); if (nav) nav.style.visibility = 'hidden';
   document.getElementById('progress').textContent = 'Sent';
   var lg = document.getElementById('legend'); if (lg) lg.remove();
@@ -2304,6 +2341,10 @@ h1 { font-size: 28px; line-height: 1.1; letter-spacing: -.01em; margin: 0; }
   body.has-panes .wrap { flex: 0 0 340px; max-width: 340px; margin: 0; height: 100vh; overflow-y: auto; border-right: 1px solid var(--line); }
   body.has-panes h1 { font-size: 22px; }
   body.has-panes #panes { display: flex; flex: 1; min-width: 0; gap: 10px; padding: 10px; }
+  .rest { display: none; }
+  body.has-panes.resting .rest { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: var(--muted); }
+  .rest h2 { font-size: 26px; color: var(--ink); margin: 0 0 8px; letter-spacing: -.01em; }
+  .rest p { margin: 0; max-width: 28em; }
   .pane { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--line); border-top: 5px solid var(--c); border-radius: 12px; overflow: hidden; }
   .pane .ph { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--muted); }
   .pane .ph b { color: var(--ink); font-weight: 600; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2317,7 +2358,7 @@ h1 { font-size: 28px; line-height: 1.1; letter-spacing: -.01em; margin: 0; }
 <body>
 <div class="wrap">
   <div class="top"><h1>Waiting for you</h1><span class="conn" id="conn"><i></i><span>Mac connected</span></span></div>
-  <p class="sub" id="sub"></p>
+  <p class="sub"><span id="sub"></span> <button type="button" id="practice" class="chip" style="margin-left:6px">Try a practice thread</button></p>
   <div class="notify" id="notify" hidden><span id="notify-text"></span> <button type="button" id="notify-on">Turn on notifications</button></div>
   <div class="offline" id="offline">Can't reach the Mac. It may be asleep or off Wi-Fi. Threads come back as soon as it is reachable, and nothing you answered is lost.</div>
   <div class="tools">
@@ -2326,11 +2367,12 @@ h1 { font-size: 28px; line-height: 1.1; letter-spacing: -.01em; margin: 0; }
   <div class="tools" id="projects" aria-label="Filter by project"></div>
   <div id="list"></div>
 </div>
-<div id="panes" aria-label="Open threads"></div>
+<div id="panes" aria-label="Open threads"><div class="rest" id="rest"><h2 id="rest-h"></h2><p id="rest-p"></p></div></div>
 <script>
 'use strict';
 var TOKEN = __TOKEN__;
 try { localStorage.setItem('rs-hub-key', TOKEN); } catch (e) {}
+var VERSION = "__VERSION__";
 var threads = [], now = Date.now() / 1000, project = '', showSnoozed = false, openMenu = null;
 function q(u) { return u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN); }
 function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
@@ -2341,6 +2383,7 @@ function ago(t) {
 }
 function load() {
   fetch(q('/api/threads'), { cache: 'no-store' }).then(function (r) { if (!r.ok) throw 0; return r.json(); }).then(function (d) {
+    if (d.version && d.version !== VERSION) { location.reload(); return; }   /* the hub was updated */
     threads = d.threads; now = d.now; setConn(true); render();
   }).catch(function () { setConn(false); });
 }
@@ -2409,6 +2452,12 @@ document.addEventListener('click', function (e) {
   if (openMenu && (!b || !b.closest('.menu'))) { openMenu.remove(); openMenu = null; if (b && b.dataset.later) return; }
   if (!b) return;
   if (b.dataset.project !== undefined) { project = b.dataset.project; render(); return; }
+  if (b.id === 'practice') {
+    b.disabled = true; b.textContent = 'Practice thread on its way';
+    fetch(q('/api/practice'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      .then(function () { setTimeout(load, 1500); setTimeout(function () { b.disabled = false; b.textContent = 'Try a practice thread'; }, 6000); });
+    return;
+  }
   if (b.id === 'togglesnoozed') { showSnoozed = !showSnoozed; render(); return; }
   if (b.dataset.wake) { snooze(b.dataset.wake, 0); return; }
   if (b.dataset.forget) {
@@ -2431,7 +2480,7 @@ document.addEventListener('click', function (e) {
   }
 });
 /* Side-by-side threads on a computer. How many fit depends on the window width. */
-var panes = [], closing = {};
+var panes = [], closing = {}, seen = {};
 try { panes = JSON.parse(localStorage.getItem('rs-hub-panes') || '[]'); } catch (e) {}
 function wide() { return matchMedia('(min-width: 1100px) and (hover: hover)').matches; }
 function maxPanes() { return Math.max(1, Math.min(4, Math.floor((innerWidth - 350) / 380))); }
@@ -2442,12 +2491,22 @@ function drawPanes() {
   /* A thread that was sent, or is finished, closes a moment later. It comes back under Waiting when the next round arrives. */
   panes.forEach(function (id) {
     var t = threads.filter(function (x) { return x.id === id; })[0];
-    if (t && t.state !== 'waiting' && t.state !== 'interrupted' && !closing[id]) {
+    var was = seen[id]; if (t) seen[id] = t.state;
+    /* Close only when this pane's thread has just been sent. Reopening a thread Claude is working on keeps it open. */
+    if (t && was === 'waiting' && t.state !== 'waiting' && t.state !== 'interrupted' && !closing[id]) {
       closing[id] = setTimeout(function () { delete closing[id]; panes = panes.filter(function (x) { return x !== id; }); savePanes(); drawPanes(); render(); }, 2500);
     }
   });
-  document.body.classList.toggle('has-panes', wide() && panes.length > 0);
-  Array.prototype.forEach.call(box.children, function (el) { if (panes.indexOf(el.dataset.id) < 0) el.remove(); });
+  /* On a computer the right side is never empty: open threads, or a calm screen saying what is going on. */
+  document.body.classList.toggle('has-panes', wide());
+  document.body.classList.toggle('resting', panes.length === 0);
+  var waitingN = threads.filter(function (t) { return t.state === 'waiting' && !(t.snoozed_until > now); }).length;
+  var workingN = threads.filter(function (t) { return t.state === 'working'; }).length;
+  document.getElementById('rest-h').textContent = waitingN ? 'Pick a thread on the left' : 'Nothing needs you right now';
+  document.getElementById('rest-p').textContent = waitingN ? (waitingN === 1 ? 'One thread is waiting for you.' : waitingN + ' threads are waiting for you.')
+    : workingN ? 'Claude is working on ' + (workingN === 1 ? 'one thread' : workingN + ' threads') + '. Go and take five minutes. It will appear on the left, and buzz your phone, when it needs you.'
+    : 'Go and take five minutes. New threads appear on the left, and buzz your phone.';
+  Array.prototype.forEach.call(box.querySelectorAll('.pane'), function (el) { if (panes.indexOf(el.dataset.id) < 0) el.remove(); });
   panes.forEach(function (id) {
     var t = threads.filter(function (x) { return x.id === id; })[0] || { id: id, title: '', source: '', colour: '#888' };
     var el = box.querySelector('.pane[data-id="' + id + '"]');
@@ -2846,6 +2905,19 @@ class Sheet:
                         "pending": locked, "boot": self.boot, "submitted": self.submitted}
             if self.finished:
                 body["finished"] = True
+            h._send(200, "application/json", json.dumps(body).encode())
+        elif path == "/answers":
+            body = {"sent": False}
+            if self.submitted and self.out.exists():
+                try:
+                    ans = json.loads(self.out.read_text())
+                    heads = {i["id"]: i.get("heading", "") for i in self.state["spec"]["items"]}
+                    body = {"sent": True, "general": ans.get("general", ""),
+                            "items": [{"heading": heads.get(cid, cid), "verdict": a.get("verdict"),
+                                       "comment": a.get("comment", ""), "files": len(a.get("attachments") or [])}
+                                      for cid, a in ans.get("items", {}).items()]}
+                except (OSError, ValueError):
+                    pass
             h._send(200, "application/json", json.dumps(body).encode())
         elif path == "/cards":
             spec_now = self.state["marked"]
@@ -3434,7 +3506,8 @@ def run_hub(args, parser):
     def hub_get(h, route_):
         if route_.path in ("/", "/index.html"):
             h._send(200, "text/html; charset=utf-8",
-                    HUB_PAGE.replace("__TOKEN__", json.dumps(token)).replace("__KEY__", token).encode(),
+                    HUB_PAGE.replace("__TOKEN__", json.dumps(token)).replace("__KEY__", token)
+                    .replace("__VERSION__", HUB_VERSION).encode(),
                     {"Cache-Control": "no-store"})
             return True
         if route_.path == "/manifest.webmanifest":
@@ -3451,7 +3524,8 @@ def run_hub(args, parser):
             h._send(200, "application/json", json.dumps({"key": vapid_keys()[1]}).encode())
             return True
         if route_.path == "/api/threads":
-            h._send(200, "application/json", json.dumps({"threads": hub.listing(), "now": time.time()}).encode(),
+            h._send(200, "application/json", json.dumps({"threads": hub.listing(), "now": time.time(),
+                                                         "version": HUB_VERSION}).encode(),
                     {"Cache-Control": "no-store"})
             return True
         if route_.path == "/phone":
@@ -3469,6 +3543,8 @@ def run_hub(args, parser):
             return True
         return False
 
+    practice = {"proc": None}
+
     def hub_post(h, route_):
         raw = h._body(64 * 1024)
         try:
@@ -3484,6 +3560,14 @@ def run_hub(args, parser):
             if ok:
                 hub.notify()   # a first notification confirms it works
             h._send(200 if ok else 400, "application/json", json.dumps({"ok": ok}).encode())
+            return True
+        if route_.path == "/api/practice":
+            # Start a pretend session that sends a practice thread, unless one is already running.
+            if practice["proc"] is None or practice["proc"].poll() is not None:
+                practice["proc"] = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--practice"],
+                                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                    cwd=str(hub_dir()))
+            h._send(200, "application/json", b'{"ok": true}')
             return True
         if route_.path == "/api/forget":
             hub.forget(str(data.get("id", "")))
@@ -3615,6 +3699,49 @@ def post_to_hub(info, args):
     print(f"Comments written to {args.out}", flush=True)
 
 
+HUB_VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+
+PRACTICE_ROUNDS = [
+    {"title": "Practice thread", "source": "practice", "color": "#5b6470",
+     "recap": "<p>A pretend session sent this so you can try the hub. Nothing here is real or kept.</p>",
+     "items": [
+         {"id": "answer", "heading": "This is a practice card",
+          "body": "<p>Nothing here is real. Press any answer, add a note or a photo if you like, then move on.</p>",
+          "ask": "Pick any answer."},
+         {"id": "send", "heading": "Then send it",
+          "body": "<p>On the last card, press Send. The thread locks, and on a computer its pane closes. A few seconds later the pretend session sends round 2, and your phone buzzes if notifications are on.</p>"},
+     ]},
+    {"title": "Practice thread, round 2", "source": "practice", "color": "#5b6470",
+     "recap": "<p>You sent round 1, and the pretend session made this round a few seconds later. Send it and the thread finishes.</p>",
+     "items": [
+         {"id": "answer", "heading": "This card changed since round 1",
+          "body": "<p>Text that changed since your last round is highlighted, so you only need to read what is new.</p>",
+          "ask": "Send this round to finish the practice."},
+     ]},
+]
+
+
+def run_practice():
+    """A pretend session: sends a practice thread to the hub, waits for each answer, then finishes."""
+    import types
+    d = hub_dir() / "practice"
+    d.mkdir(parents=True, exist_ok=True)
+    items = d / "items.json"
+    for n, spec in enumerate(PRACTICE_ROUNDS, 1):
+        info = read_hub_info()
+        if not info:
+            return
+        items.write_text(json.dumps(spec))
+        out = d / f"round{n}.json"
+        if out.exists():
+            out.unlink()
+        post_to_hub(info, types.SimpleNamespace(items_file=items, out=out, open=False))
+        time.sleep(6)   # "Claude is working"
+    info = read_hub_info()
+    if info:
+        hub_request(info, "POST", "/api/admin/finish", {"items_file": str(items.resolve())})
+
+
 def install_hub(args):
     """Start the hub now and at every login (macOS launch agent)."""
     if sys.platform != "darwin":
@@ -3704,6 +3831,7 @@ def main():
     parser.add_argument("--install-hub", action="store_true", help="start the hub now and at every login (macOS)")
     parser.add_argument("--uninstall-hub", action="store_true", help="stop the hub and remove it from login")
     parser.add_argument("--standalone", action="store_true", help="serve this sheet on its own even when a hub is running")
+    parser.add_argument("--practice", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--secure", action="store_true",
                         help="with --hub and --phone, also serve the hub on Tailscale's private HTTPS (needed for phone notifications)")
     args = parser.parse_args()
@@ -3715,6 +3843,9 @@ def main():
         return
     if args.hub:
         run_hub(args, parser)
+        return
+    if args.practice:
+        run_practice()
         return
     if not args.items_file:
         parser.error("an items file is needed")
