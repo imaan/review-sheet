@@ -48,6 +48,9 @@ def main():
         status, page = get(f"{base}/?t={token}")
         assert status == 200 and b"Waiting for you" in page, "inbox did not render"
         assert get(f"{base}/api/threads")[0] == 403, "thread list served without the key"
+        assert get(f"{base}/manifest.webmanifest")[0] == 403, "manifest served without the key"
+        man = json.loads(get(f"{base}/manifest.webmanifest?t={token}")[1])
+        assert man["start_url"] == f"/?t={token}", "home screen app would open without its key"
         assert get(f"{base}/api/admin/post", b"{}")[0] == 403, "admin API open without the admin key"
 
         def post_round(n):

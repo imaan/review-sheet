@@ -2155,6 +2155,29 @@ def script_json(value):
     return json.dumps(value).replace("</", "<\\/")
 
 
+_PROJECT_NAMES = {}
+
+
+def project_name(cwd):
+    """A readable name for the project a session runs in: its git repository's folder, so worktrees and
+    branch folders share the repository's name. Outside git, the folder's own name."""
+    cwd = Path(cwd)
+    if cwd == Path.home():
+        return ""
+    if cwd not in _PROJECT_NAMES:
+        name = cwd.name
+        try:
+            out = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                 capture_output=True, text=True, timeout=5)
+            common = Path(out.stdout.strip())
+            if out.returncode == 0 and common.name == ".git":
+                name = common.parent.name
+        except Exception:
+            pass
+        _PROJECT_NAMES[cwd] = name
+    return _PROJECT_NAMES[cwd]
+
+
 def project_colour(spec, source=""):
     """The sheet's colour: spec "color" if it is a #rrggbb value, else one derived from the thread's name,
     so every sheet from the same project looks the same."""
@@ -2183,13 +2206,22 @@ HUB_MANIFEST = json.dumps({
 # The home screen icon opens "/" without the key. This page has no secrets: it finds the key this
 # browser saved when the full link was first opened, and goes there.
 HUB_BOOT_PAGE = b"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Review Sheet</title><link rel="manifest" href="/manifest.webmanifest">
+<title>Review Sheet</title>
 <body style="font:17px/1.5 -apple-system,system-ui,sans-serif;background:#f6f5f2;color:#1b1c1f;max-width:34em;margin:15vh auto;padding:0 20px">
 <script>
 try { var k = localStorage.getItem('rs-hub-key'); if (k) location.replace('/?t=' + encodeURIComponent(k)); } catch (e) {}
 </script>
 <h1 style="font-size:22px">Open the full link once</h1>
-<p>This page needs the private link from your computer, the one that ends in a key. Open it once on this device and it is remembered.</p>
+<p>This page needs the private link from your computer, the one that ends in a key. Paste it here and it is remembered on this device.</p>
+<form id="f"><input id="u" type="url" placeholder="Paste the hub link" aria-label="Hub link" style="width:100%;font:inherit;font-size:16px;padding:10px 12px;border:1px solid #e3e1dc;border-radius:10px">
+<button style="margin-top:10px;font:inherit;min-height:44px;padding:0 20px;border:0;border-radius:10px;background:#1b1c1f;color:#fff">Open</button></form>
+<script>
+document.getElementById('f').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var m = /[?&]t=([^&#\s]+)/.exec(document.getElementById('u').value);
+  if (m) { try { localStorage.setItem('rs-hub-key', decodeURIComponent(m[1])); } catch (x) {} location.replace('/?t=' + m[1]); }
+});
+</script>
 """
 
 HUB_PAGE = """<!doctype html>
@@ -2200,7 +2232,7 @@ HUB_PAGE = """<!doctype html>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Review">
 <meta name="theme-color" content="#f6f5f2">
-<link rel="manifest" href="/manifest.webmanifest">
+<link rel="manifest" href="/manifest.webmanifest?t=__KEY__">
 <link rel="apple-touch-icon" href="/icon.svg">
 <title>Review Sheet</title>
 <style>
@@ -2339,7 +2371,8 @@ function render() {
   html += waiting.length ? '<div class="group">' + waiting.map(row).join('') + '</div>'
     : '<div class="group"><div class="empty">' + (text || project ? 'No threads match.' : 'When a session sends you a sheet, it shows up here.') + '</div></div>';
   if (working.length) html += '<div class="group"><h2>Claude is working</h2>' + working.map(row).join('') + '</div>';
-  if (snoozed.length) html += '<div class="group"><h2>Snoozed</h2>' + snoozed.map(row).join('') + '</div>';
+  if (snoozed.length) html += '<div class="group"><button class="chip" id="togglesnoozed">' + (showSnoozed ? 'Hide snoozed' : 'Show ' + snoozed.length + ' snoozed') + '</button>' +
+    (showSnoozed ? '<div style="margin-top:10px">' + snoozed.map(row).join('') + '</div>' : '') + '</div>';
   if (finished.length) html += '<div class="group"><h2>Finished</h2>' + finished.map(row).join('') + '</div>';
   document.getElementById('list').innerHTML = html;
   Array.prototype.forEach.call(document.querySelectorAll('.row'), function (r) {
@@ -2356,6 +2389,7 @@ document.addEventListener('click', function (e) {
   if (openMenu && (!b || !b.closest('.menu'))) { openMenu.remove(); openMenu = null; if (b && b.dataset.later) return; }
   if (!b) return;
   if (b.dataset.project !== undefined) { project = b.dataset.project; render(); return; }
+  if (b.id === 'togglesnoozed') { showSnoozed = !showSnoozed; render(); return; }
   if (b.dataset.wake) { snooze(b.dataset.wake, 0); return; }
   if (b.dataset.forget) {
     fetch(q('/api/forget'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: b.dataset.forget }) })
@@ -2642,7 +2676,7 @@ class Sheet:
     # ----- content -----
     def source(self, spec=None):
         spec = spec if spec is not None else self.state["spec"]
-        return str(spec.get("source") or ("" if self.cwd == Path.home() else self.cwd.name))
+        return str(spec.get("source") or project_name(self.cwd))
 
     def colour(self):
         return project_colour(self.state["spec"], self.source())
@@ -3096,8 +3130,9 @@ class Hub:
                      title=spec.get("title", ""), source=sheet.source(), colour=sheet.colour(),
                      round=sheet.round, cards=len(spec["items"]), state="waiting", updated=time.time(),
                      boot=sheet.boot, snoozed_until=0)
-            t["text"] = " ".join([spec.get("title", "")] + [i.get("heading", "") + " " + i.get("ask", "")
-                                                            for i in spec["items"]])[:4000]
+            t["text"] = " ".join([spec.get("title", ""), strip_html(spec.get("recap", ""))] +
+                                 [" ".join((i.get("heading", ""), i.get("ask", ""), strip_html(i.get("body", ""))))
+                                  for i in spec["items"]])[:12000]
             self.sheets[tid] = sheet
             self.save()
         return tid, sheet
@@ -3197,9 +3232,6 @@ def run_hub(args, parser):
         if route_.path == "/" and not h._token_ok(route_.query):
             h._send(200, "text/html; charset=utf-8", HUB_BOOT_PAGE, {"Cache-Control": "no-store"})
             return True
-        if route_.path == "/manifest.webmanifest":
-            h._send(200, "application/manifest+json", HUB_MANIFEST)
-            return True
         if route_.path == "/icon.svg":
             h._send(200, "image/svg+xml", HUB_ICON, {"Cache-Control": "max-age=86400"})
             return True
@@ -3207,8 +3239,16 @@ def run_hub(args, parser):
 
     def hub_get(h, route_):
         if route_.path in ("/", "/index.html"):
-            h._send(200, "text/html; charset=utf-8", HUB_PAGE.replace("__TOKEN__", json.dumps(token)).encode(),
+            h._send(200, "text/html; charset=utf-8",
+                    HUB_PAGE.replace("__TOKEN__", json.dumps(token)).replace("__KEY__", token).encode(),
                     {"Cache-Control": "no-store"})
+            return True
+        if route_.path == "/manifest.webmanifest":
+            # Behind the key, so the home screen icon can open straight into the inbox with it.
+            # A home screen app on an iPhone keeps its own storage, apart from Safari's.
+            man = json.loads(HUB_MANIFEST)
+            man["start_url"] = "/?t=" + token
+            h._send(200, "application/manifest+json", json.dumps(man).encode())
             return True
         if route_.path == "/api/threads":
             h._send(200, "application/json", json.dumps({"threads": hub.listing(), "now": time.time()}).encode(),
