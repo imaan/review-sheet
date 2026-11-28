@@ -1940,6 +1940,19 @@ function openNextRound() {
   try { sessionStorage.setItem('rs-next-round', '1'); } catch (err) {}
   location.reload();
 }
+/* Say plainly when the next round is late, what that means and how to get things moving. */
+function showStall(st) {
+  var label = document.querySelector('.done .waiting span:last-child'), next = document.querySelector('.done .next');
+  if (!label || !next) return;
+  var mins = Math.round((st.since_sent || 0) / 60);
+  if (st.session_closed) {
+    label.textContent = 'Stalled: the session has closed';
+    next.textContent = 'The Claude session that sent this has closed, so nothing here can reach it. Start it again from its terminal to carry on.';
+  } else if (mins >= 20) {
+    label.textContent = 'Stalled: no reply for ' + mins + ' min';
+    next.textContent = 'You answered ' + mins + ' minutes ago and the next round has not arrived. Its session may still be busy, or it may have moved on without telling the hub. Write below to nudge it, or check its terminal.';
+  }
+}
 function waitForNextRound() {
   if (waitBusy || finished) return;
   if (!waitStarted) waitStarted = Date.now();
@@ -1954,6 +1967,7 @@ function waitForNextRound() {
     lastStatus = st;
     if (st.finished) { if (!finished) showFinished(); return; }
     if (st.boot && st.boot !== BOOT_ID) { openNextRound(); return; }
+    showStall(st);
     throw new Error('same round');
   }).catch(function () {
     var waited = Date.now() - waitStarted;
@@ -2364,6 +2378,7 @@ h1 { font-size: 28px; line-height: 1.1; letter-spacing: -.01em; margin: 0; }
 .row .side { display: flex; flex-direction: column; align-items: flex-end; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .badge { background: var(--accent); color: #fff; border-radius: 999px; font-size: 12px; font-weight: 600; padding: 1px 8px; }
 .row.working, .row.finished { opacity: .8; }
+.row.sel { outline: 2px solid var(--ink); outline-offset: 2px; }
 .row.interrupted { background: var(--warn-bg); border-color: #ecd9b0; }
 .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--muted); display: inline-block; vertical-align: -1px; animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -2485,6 +2500,7 @@ function render() {
     var a = r.querySelector('a.open'); if (a && panes.indexOf(a.getAttribute('href').split('/')[2]) >= 0) r.classList.add('shown');
   });
   drawPanes();
+  if (typeof markSel === 'function') markSel();
 }
 function snooze(id, until) {
   fetch(q('/api/snooze'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id, until: until }) })
@@ -2575,6 +2591,24 @@ document.getElementById('list').addEventListener('click', function (e) {
   drawPanes(); render();
 });
 addEventListener('resize', drawPanes);
+/* Keys on a computer: J and K move through the list, Enter opens the selected thread, Escape closes the last pane. */
+var selIdx = -1;
+function markSel() {
+  var rows = document.querySelectorAll('#list .row');
+  Array.prototype.forEach.call(rows, function (r, i) { r.classList.toggle('sel', i === selIdx); });
+  if (rows[selIdx]) rows[selIdx].scrollIntoView({ block: 'nearest' });
+}
+document.addEventListener('keydown', function (e) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  var tag = e.target && e.target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') { if (e.key === 'Escape') e.target.blur(); return; }
+  var rows = document.querySelectorAll('#list .row');
+  if (e.key === 'j' || e.key === 'ArrowDown') { selIdx = Math.min(rows.length - 1, selIdx + 1); markSel(); e.preventDefault(); }
+  else if (e.key === 'k' || e.key === 'ArrowUp') { selIdx = Math.max(0, selIdx - 1); markSel(); e.preventDefault(); }
+  else if (e.key === 'Enter' && rows[selIdx]) { rows[selIdx].querySelector('a.open').click(); e.preventDefault(); }
+  else if (e.key === 'Escape' && panes.length) { panes.pop(); savePanes(); drawPanes(); render(); }
+  else if (e.key === '/') { document.getElementById('q').focus(); e.preventDefault(); }
+});
 /* Phone notifications: need the secure (https) address, and on an iPhone the home screen app. */
 (function () {
   var box = document.getElementById('notify'), txt = document.getElementById('notify-text'), btn = document.getElementById('notify-on');
@@ -2638,7 +2672,11 @@ function load() {
     var cont = document.getElementById('cont');
     cont.style.display = t.session_closed ? 'none' : 'block';
     if (t.session_closed) document.getElementById('cont-s').textContent = '';
-    document.getElementById('s').textContent = t.session_closed ? 'The session that sent this has closed. Here is what you answered.' : t.state === 'finished' ? 'This review is finished. Here is what you answered.'
+    var mins = Math.round((d.now - t.updated) / 60);
+    if (t.state === 'working') document.querySelector('#cont label').textContent = 'Nudge its session';
+    document.getElementById('s').textContent = t.session_closed ? 'The session that sent this has closed. Here is what you answered.'
+      : t.state === 'working' ? 'You answered this ' + mins + ' min ago and the next round has not arrived. Its session may still be busy, or it may have moved on without telling the hub. Write below to nudge it, or check its terminal.'
+      : t.state === 'finished' ? 'This review is finished. Here is what you answered.'
       : 'Waiting for its session to send it again. This page opens it when it arrives.';
     document.getElementById('hist').innerHTML = (t.history || []).slice().reverse().map(function (h) {
       return '<section style="background:#fff;border:1px solid #e3e1dc;border-radius:14px;padding:14px 16px;margin-bottom:12px;border-top:5px solid ' + esc(t.colour) + '">' +
@@ -2816,6 +2854,7 @@ class Sheet:
         self.boot = secrets.token_hex(6)
         self.finished = False
         self.submitted = False
+        self.submitted_at = 0
         self.attach_dir = self.out.with_name(self.out.stem + ".attachments")
         self.requests_path = self.items_file.with_name(self.items_file.stem + ".edit-requests.jsonl")
         m = re.search(r"round[-_ ]?(\d+)", self.out.stem, re.I)
@@ -2969,6 +3008,8 @@ class Sheet:
                 body["finished"] = True
             if self.session_alive and not self.session_alive():
                 body["session_closed"] = True
+            if self.submitted:
+                body["since_sent"] = int(time.time() - self.submitted_at)
             h._send(200, "application/json", json.dumps(body).encode())
         elif path == "/answers":
             body = {"sent": False}
@@ -3116,6 +3157,7 @@ class Sheet:
                 answers = self.clean_answers(data)
                 self.out.write_text(json.dumps(answers, indent=2))
                 self.submitted = True
+                self.submitted_at = time.time()
             h._send(200, "application/json", b'{"ok": true}')
             if self.on_submit:
                 self.on_submit(self, answers)
