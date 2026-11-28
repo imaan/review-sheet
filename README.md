@@ -61,6 +61,8 @@ If you read on your phone, add a line like this to your `~/.claude/CLAUDE.md` so
 I read on my phone. When you start a review sheet, launch it with --lan and give me the link.
 ```
 
+To open sheets in a particular browser, for example to keep them apart from personal browsing, set `REVIEW_SHEET_BROWSER` to its name, such as `Google Chrome`.
+
 Use `--phone` in place of `--lan` if you use Tailscale and want the link to work away from home too.
 
 ## What the buttons mean

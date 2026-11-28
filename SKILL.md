@@ -27,6 +27,7 @@ Two variants with the same input and output files:
    `python3 ~/.claude/skills/review-sheet/serve_review_cards.py items.json --out round1.json --open`
    If the user reads on a phone (their instructions may say so), add `--lan` so a phone on the same Wi-Fi can open it, or `--phone` if they use Tailscale (it works away from home too, and prints the Tailscale name so one link opens on both). Give the user the full printed link, including the `?t=` key, because the page refuses to open without it. `--host` and `--public-host` cover other setups. On a computer the page also has a Phone button that shows a QR code for the same link.
    Never start the server with `&` inside a compound command. The wrapper exits, the server is orphaned and you never hear when the user sends.
+   If `REVIEW_SHEET_BROWSER` is set, `--open` uses that browser. When you open a sheet link yourself, use `open -a "$REVIEW_SHEET_BROWSER" <link>`, not the default browser.
    Other sessions may have their own sheets open on the same computer. To stop a sheet, stop your own background task. Never `pkill` or `killall` the script by name, because that closes everyone else's sheets too.
 3. Straight after launching, watch the edit-requests file (`<items stem>.edit-requests.jsonl`, printed at startup). Create it with `touch` first, then run `tail -n 0 -f <that file>` under a persistent Monitor. This is how edit requests reach you while the user is still reviewing.
 4. Tell the user the sheet is open and end your turn. Do not repeat the items in chat.

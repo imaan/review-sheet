@@ -35,6 +35,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -2270,6 +2271,22 @@ FINISHED_PAGE = (
 ).encode()
 
 
+def open_in_browser(url):
+    """Open the sheet in REVIEW_SHEET_BROWSER if set (an app name such as "Google Chrome"), else the default browser.
+    Handy for keeping sheets apart from personal browsing."""
+    app = os.environ.get("REVIEW_SHEET_BROWSER", "").strip()
+    if app:
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", "-a", app, url])
+                return
+            if webbrowser.get(app).open(url):
+                return
+        except Exception:
+            pass
+    webbrowser.open(url)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("items_file", type=Path)
@@ -2697,7 +2714,7 @@ def main():
     print(f"Edit requests land in {requests_path}", flush=True)
     print(f"Attachments land in {attach_dir}", flush=True)
     if args.open:
-        webbrowser.open(url)
+        open_in_browser(url)
     server.serve_forever()
     executor.shutdown(wait=False)
     print(f"Comments written to {args.out}", flush=True)
