@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -59,7 +60,7 @@ EDGE_TIMEOUT = 90                  # seconds per card before falling back to say
 
 CACHE_DIR = Path(tempfile.gettempdir()) / "review-sheet-audio"
 BOOT_ID = secrets.token_hex(6)     # one per server run; keys the page's saved state
-TOKEN = secrets.token_urlsafe(18)  # one per server run; every request from the page must carry it
+TOKEN = secrets.token_urlsafe(18)  # every request from the page must carry it; kept across rounds of one sheet
 MAX_FILES = 300                    # attachments per sheet
 MAX_TOTAL = 1024 * 1024 * 1024     # bytes of attachments per sheet
 MAX_UPLOAD = 50 * 1024 * 1024      # bytes per attached file
@@ -106,6 +107,266 @@ def tailscale_address():
         except Exception:
             continue
     return None
+
+
+SESSION_KEY_LIFETIME = 24 * 3600   # seconds a sheet keeps the same link before it gets a fresh key
+
+
+def session_dir():
+    """A folder only this user can read, for the saved link of each sheet."""
+    d = Path.home() / ".cache" / "review-sheet"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if hasattr(os, "getuid"):
+        st = d.stat()
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            os.chmod(d, 0o700)
+    return d
+
+
+def read_session(path):
+    try:
+        if hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
+            return {}
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_session(path, data):
+    """Write the file privately and atomically, never following a planted link."""
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def lan_address():
+    """This computer's address on the local network (home Wi-Fi), or None."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))   # picks the outgoing interface; sends nothing
+            ip = s.getsockname()[0]
+    except OSError:
+        return None
+    return None if ip.startswith("127.") else ip
+
+
+# QR codes, so a phone can open the sheet by pointing its camera at the computer screen.
+def _gf_mul(x, y):
+    z = 0
+    for i in reversed(range(8)):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z & 0xFF
+
+
+def _rs_remainder(data, degree):
+    div = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            div[j] = _gf_mul(div[j], root)
+            if j + 1 < degree:
+                div[j] ^= div[j + 1]
+        root = _gf_mul(root, 0x02)
+    res = [0] * degree
+    for b in data:
+        factor = b ^ res.pop(0)
+        res.append(0)
+        for i, coef in enumerate(div):
+            res[i] ^= _gf_mul(coef, factor)
+    return res
+
+
+# Error correction level M, versions 1 to 10: (codewords per block, number of blocks)
+_QR_M = {1: (10, 1), 2: (16, 1), 3: (26, 1), 4: (18, 2), 5: (24, 2),
+         6: (16, 4), 7: (18, 4), 8: (22, 4), 9: (22, 5), 10: (26, 5)}
+
+
+def _raw_codewords(ver):
+    n = (16 * ver + 128) * ver + 64
+    if ver >= 2:
+        na = ver // 7 + 2
+        n -= (25 * na - 10) * na - 55
+        if ver >= 7:
+            n -= 36
+    return n // 8
+
+
+def qr_matrix(text):
+    """Encode text as a QR code (byte mode, level M). Returns a square list of rows of booleans."""
+    data = text.encode("utf-8")
+    for ver in range(1, 11):
+        ecc_len, nblocks = _QR_M[ver]
+        cap = _raw_codewords(ver) - ecc_len * nblocks
+        cc_bits = 8 if ver < 10 else 16
+        if 4 + cc_bits + 8 * len(data) <= cap * 8:
+            break
+    else:
+        raise ValueError("text too long for a QR code")
+    bits = [0, 1, 0, 0] + [(len(data) >> i) & 1 for i in reversed(range(cc_bits))]
+    for b in data:
+        bits += [(b >> i) & 1 for i in reversed(range(8))]
+    bits += [0] * min(4, cap * 8 - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    words = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(words) < cap:
+        words.append(pad)
+        pad ^= 0xEC ^ 0x11
+    raw = _raw_codewords(ver)
+    nshort = nblocks - raw % nblocks
+    short_len = raw // nblocks
+    blocks, k = [], 0
+    for i in range(nblocks):
+        dlen = short_len - ecc_len + (0 if i < nshort else 1)
+        dat = words[k:k + dlen]
+        k += dlen
+        ecc = _rs_remainder(dat, ecc_len)
+        if i < nshort:
+            dat = dat + [None]
+        blocks.append(dat + ecc)
+    stream = []
+    for i in range(len(blocks[0])):
+        for blk in blocks:
+            if blk[i] is not None:
+                stream.append(blk[i])
+
+    size = ver * 4 + 17
+    mod = [[False] * size for _ in range(size)]
+    fn = [[False] * size for _ in range(size)]
+
+    def put(x, y, dark):
+        mod[y][x] = dark
+        fn[y][x] = True
+
+    for i in range(size):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                x, y = cx + dx, cy + dy
+                if 0 <= x < size and 0 <= y < size:
+                    put(x, y, max(abs(dx), abs(dy)) not in (2, 4))
+    if ver > 1:
+        na = ver // 7 + 2
+        step = (ver * 4 + na * 2 + 1) // (na * 2 - 2) * 2
+        pos = sorted([size - 7 - i * step for i in range(na - 1)] + [6])
+        for a in pos:
+            for b in pos:
+                if (a, b) in ((6, 6), (6, pos[-1]), (pos[-1], 6)):
+                    continue
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        put(a + dx, b + dy, max(abs(dx), abs(dy)) != 1)
+    if ver >= 7:
+        rem = ver
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        vbits = ver << 12 | rem
+        for i in range(18):
+            bit = (vbits >> i) & 1 == 1
+            a, b = size - 11 + i % 3, i // 3
+            put(a, b, bit)
+            put(b, a, bit)
+
+    def draw_format(mask):
+        d = (0 << 3) | mask  # level M has format bits 00
+        rem = d
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        f = (d << 10 | rem) ^ 0x5412
+        g = lambda i: (f >> i) & 1 == 1
+        for i in range(6):
+            put(8, i, g(i))
+        put(8, 7, g(6))
+        put(8, 8, g(7))
+        put(7, 8, g(8))
+        for i in range(9, 15):
+            put(14 - i, 8, g(i))
+        for i in range(8):
+            put(size - 1 - i, 8, g(i))
+        for i in range(8, 15):
+            put(8, size - 15 + i, g(i))
+        put(8, size - 8, True)
+
+    draw_format(0)  # reserve the format areas before placing data
+    i, right = 0, size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                y = size - 1 - vert if ((right + 1) & 2) == 0 else vert
+                if not fn[y][x] and i < len(stream) * 8:
+                    mod[y][x] = (stream[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                    i += 1
+        right -= 2
+
+    masks = [
+        lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+        lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+        lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+        lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0,
+    ]
+
+    def apply(m):
+        for y in range(size):
+            for x in range(size):
+                if not fn[y][x] and masks[m](x, y):
+                    mod[y][x] = not mod[y][x]
+
+    def penalty():
+        p = 0
+        for grid in (mod, [list(c) for c in zip(*mod)]):
+            for row in grid:
+                run, prev = 0, None
+                for v in row + [None]:
+                    if v == prev:
+                        run += 1
+                    else:
+                        if run >= 5:
+                            p += run - 2
+                        run, prev = 1, v
+        for y in range(size - 1):
+            for x in range(size - 1):
+                if mod[y][x] == mod[y][x + 1] == mod[y + 1][x] == mod[y + 1][x + 1]:
+                    p += 3
+        dark = sum(map(sum, mod))
+        p += abs(dark * 20 - size * size * 10) // (size * size) * 10
+        return p
+
+    best = None
+    for m in range(8):
+        apply(m)
+        draw_format(m)
+        score = penalty()
+        if best is None or score < best[0]:
+            best = (score, m)
+        apply(m)  # undo
+    apply(best[1])
+    draw_format(best[1])
+    return mod
+
+
+def qr_svg(text):
+    """A QR code as a small standalone SVG, with the standard four-module quiet zone."""
+    m = qr_matrix(text)
+    n = len(m) + 8
+    path = "".join(f"M{x + 4} {y + 4}h1v1h-1z" for y, row in enumerate(m) for x, v in enumerate(row) if v)
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {n} {n}" shape-rendering="crispEdges" '
+            f'role="img" aria-label="QR code for this sheet"><rect width="{n}" height="{n}" fill="#fff"/>'
+            f'<path d="{path}" fill="#000"/></svg>')
 
 
 class _TextExtractor(HTMLParser):
@@ -299,6 +560,8 @@ try {
   if (matchMedia('(hover: none) and (pointer: coarse)').matches || /[?&]touch=1/.test(location.search))
     document.documentElement.classList.add('touch');
 } catch (err) {}
+/* Keyboard shortcuts stay out of sight until asked for (the Keys button or ?). Remembered per browser. */
+try { if (localStorage.getItem('rs-keys') === '1') document.documentElement.classList.add('keys-on'); } catch (err) {}
 </script>
 <style>
 :root {
@@ -495,10 +758,29 @@ footer .k {
   margin-right: 4px; min-width: 16px; text-align: center;
 }
 footer .k-note { color: #0E7C86; margin-left: 6px; }
+footer#legend { display: none; }
+html.keys-on footer#legend { display: flex; }
+#keysbtn[aria-pressed="true"] { color: var(--fg); background: var(--bg); }
+.touch #keysbtn { display: none; }
 .done { text-align: center; padding: 72px 20px; flex: 1; animation: cardIn .24s var(--ease-out); }
 .done h2 { font-size: 24px; margin: 18px 0 6px; }
 .done .tally { margin: 0 0 4px; }
-.done .next { color: var(--muted); margin: 0; }
+.done .next { color: var(--muted); margin: 0 auto; max-width: 30em; }
+.done .waiting { display: inline-flex; align-items: center; gap: 10px; margin: 22px 0 8px; color: var(--fg); }
+.done .waiting i { width: 8px; height: 8px; border-radius: 50%; background: var(--iter); animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .done .waiting i { animation: none; } }
+#phonedlg { border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px 18px; max-width: 340px; width: calc(100% - 32px); background: var(--card); color: var(--fg); box-shadow: 0 20px 50px rgba(32,36,42,.18); text-align: center; }
+#phonedlg::backdrop { background: rgba(26,26,26,.28); }
+#phonedlg h3 { margin: 0 0 4px; font-size: 18px; font-weight: var(--fw-semibold); }
+#phonedlg p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.5; }
+#phonedlg .qr { width: 220px; height: 220px; margin: 16px auto 14px; }
+#phonedlg .qr svg { width: 100%; height: 100%; display: block; }
+#phonedlg .link { font-size: 12px; color: var(--muted); word-break: break-all; margin: 10px 0 14px; user-select: all; }
+#phonedlg button { font: inherit; font-size: 15px; min-height: 40px; padding: 0 22px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--fg); cursor: pointer; transition-property: background-color, transform; transition-duration: .15s; }
+#phonedlg button:hover { background: var(--bg); }
+#phonedlg button:active { transform: scale(.96); }
+#phonebtn svg { width: 14px; height: 14px; vertical-align: -2px; fill: none; stroke: currentColor; stroke-width: 1.8; }
 .done .tick { width: 56px; height: 56px; margin: 0 auto; border-radius: 50%; background: var(--good); display: flex; align-items: center; justify-content: center; }
 .done .tick svg { width: 28px; height: 28px; fill: none; stroke: #fff; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
 .fallback {
@@ -674,12 +956,22 @@ button, label, a, .lookup { -webkit-tap-highlight-color: transparent; touch-acti
   <div class="sheet-title">$title</div>
   <div class="progress" id="progress"></div>
   <div class="nav">
+    <button id="phonebtn" type="button" title="Open on your phone" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="1.8"/><path d="M7 12.2h2"/></svg> Phone</button>
+    <button id="keysbtn" type="button" title="Keyboard shortcuts (?)" aria-controls="legend" aria-pressed="false">Keys</button>
     <button id="editbtn" title="Request an edit (e)">&#9998;<span class="lbl"> Edit</span></button>
     <button id="prev" title="Previous card">&#8249;</button>
     <button id="next" title="Next card">&#8250;</button>
   </div>
 </header>
 <div id="pbar" aria-hidden="true"><b></b></div>
+<dialog id="phonedlg" aria-labelledby="phonedlg-h">
+  <h3 id="phonedlg-h">Open on your phone</h3>
+  <p>Point your phone's camera at the code.</p>
+  <div class="qr"></div>
+  <p>Answers are kept in each browser separately, so pick one place to answer.</p>
+  <div class="link"></div>
+  <button type="button" id="phoneclose">Done</button>
+</dialog>
 <main id="main">
 $cards_html
 </main>
@@ -694,6 +986,7 @@ $cards_html
   <span><span class="k">e</span>request edit</span>
   <span class="lg-notes"><span class="k">esc</span>leave notes</span>
   <span><span class="k">enter</span><span id="enterlabel">next card</span></span>
+  <span><span class="k">?</span>hide these</span>
 </footer>
 <nav id="touchbar">
   <button id="tprev" type="button">Back</button>
@@ -705,7 +998,7 @@ var TOUCH = document.documentElement.classList.contains('touch');
 var BOOT_ID = $boot_id_json;
 /* Every request carries this run's secret, so other web pages open in the same browser cannot post answers or files. */
 var TOKEN = $token_json;
-function withT(u) { return u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN); }
+function withT(u) { return u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN) + '&b=' + BOOT_ID; }
 var cards = Array.prototype.slice.call(document.querySelectorAll('.card'));
 var ITEM_IDS = $item_ids_json;
 var NARR = $narr_json;
@@ -1296,8 +1589,11 @@ function focusNotes() {
   return false;
 }
 
+var sent = false;
 function poll() {
+  if (sent) return;
   fetch(withT('/status')).then(function (r) { return r.json(); }).then(function (st) {
+    if (st.boot && st.boot !== BOOT_ID) { openNextRound(); return; }   /* this round was sent from another device */
     for (var id in st.audio) audioState[id] = st.audio[id];
     if (audioState[cardId(idx)] === 'ready' && !player.src) loadAudio(false);
     updateAudioUI();
@@ -1353,6 +1649,7 @@ function refreshCards() {
 var STATE_KEY = 'rs-live-' + BOOT_ID;
 
 function saveState() {
+  if (sent) return;   /* answers already went to Claude; nothing left to restore */
   var s = { idx: idx, card: cardId(idx), saved: Date.now(), general: '', items: {}, attachments: attachments };
   ITEM_IDS.forEach(function (id) {
     var v = document.querySelector('input[name="verdict-' + CSS.escape(id) + '"]:checked');
@@ -1432,6 +1729,7 @@ function send() {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   }).then(function (res) {
+    if (res.status === 409) { openNextRound(); return new Promise(function () {}); }
     if (!res.ok) throw new Error('bad status');
     player.pause();
     var counts = { good: 0, change: 0, drop: 0, iterate: 0 }, files = gpaths.length;
@@ -1447,7 +1745,12 @@ function send() {
     var line = parts.join(', ') + (files ? ', with ' + files + (files === 1 ? ' file' : ' files') : '') + '.';
     document.getElementById('main').innerHTML =
       '<div class="done"><div class="tick" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>' +
-      '<h2>Sent to Claude</h2><p class="tally"></p><p class="next">You can close this tab and go back to the session.</p></div>';
+      '<h2>Sent to Claude</h2><p class="tally"></p>' +
+      '<div class="waiting" role="status"><i aria-hidden="true"></i><span>Claude is working on the next round</span></div>' +
+      '<p class="next">Keep this page open and the next round appears here by itself. If Claude has finished, you can close it.</p></div>';
+    sent = true;
+    if (typeof window.onReviewSent === 'function') window.onReviewSent(payload);
+    else waitForNextRound();
     document.querySelector('.done .tally').textContent = line.charAt(0).toUpperCase() + line.slice(1);
     var pb = document.getElementById('pbar'); if (pb) pb.querySelector('b').style.width = '100%';
     var nav = document.querySelector('header .nav'); if (nav) nav.style.visibility = 'hidden';
@@ -1482,7 +1785,71 @@ function send() {
   });
 }
 
+/* After Send, the next round is served at this same address. Watch for a new server and open it. */
+var waitStarted = 0, waitTimer = null, waitBusy = false;
+function openNextRound() {
+  try { sessionStorage.setItem('rs-next-round', '1'); } catch (err) {}
+  location.reload();
+}
+function waitForNextRound() {
+  if (waitBusy) return;
+  if (!waitStarted) waitStarted = Date.now();
+  clearTimeout(waitTimer);
+  waitBusy = true;
+  var ctl = window.AbortController ? new AbortController() : null;
+  var giveUp = setTimeout(function () { if (ctl) ctl.abort(); }, 8000);
+  fetch(withT('/status'), { cache: 'no-store', signal: ctl ? ctl.signal : undefined }).then(function (r) {
+    if (!r.ok) throw new Error('not yet');
+    return r.json();
+  }).then(function (st) {
+    if (st.boot && st.boot !== BOOT_ID) { openNextRound(); return; }
+    throw new Error('same round');
+  }).catch(function () {
+    var waited = Date.now() - waitStarted;
+    var next = document.querySelector('.done .next');
+    if (waited > 10 * 60 * 1000 && next && !next.getAttribute('data-long')) {
+      next.setAttribute('data-long', '1');
+      next.textContent = 'Still waiting. If Claude has finished, you can close this page. If it gave you a new link, open that instead.';
+    }
+    waitTimer = setTimeout(waitForNextRound, waited > 30 * 60 * 1000 ? 15000 : 2500);
+  }).then(function () { clearTimeout(giveUp); waitBusy = false; });
+}
+document.addEventListener('visibilitychange', function () {
+  if (sent && !window.onReviewSent && document.visibilityState === 'visible') waitForNextRound();
+});
+(function () {
+  var arrived = false;
+  try { arrived = sessionStorage.getItem('rs-next-round') === '1'; sessionStorage.removeItem('rs-next-round'); } catch (err) {}
+  if (arrived) { alertSoft('The next round is here.'); ding(); }
+})();
+
+/* Keyboard shortcuts: hidden by default so a first-time reader sees only the card. */
+function toggleKeys(force) {
+  var on = typeof force === 'boolean' ? force : !document.documentElement.classList.contains('keys-on');
+  document.documentElement.classList.toggle('keys-on', on);
+  document.getElementById('keysbtn').setAttribute('aria-pressed', on ? 'true' : 'false');
+  try { localStorage.setItem('rs-keys', on ? '1' : '0'); } catch (err) {}
+}
+document.getElementById('keysbtn').addEventListener('click', function () { toggleKeys(); });
+toggleKeys(document.documentElement.classList.contains('keys-on'));
+
+/* Open on phone: shown only when this page was opened at an address a phone can reach. */
+(function () {
+  var btn = document.getElementById('phonebtn'), dlg = document.getElementById('phonedlg');
+  if (TOUCH || !btn || !dlg || typeof dlg.showModal !== 'function') return;
+  fetch(withT('/phone')).then(function (r) { return r.json(); }).then(function (ph) {
+    if (!ph.url) return;
+    dlg.querySelector('.qr').innerHTML = ph.svg;
+    dlg.querySelector('.link').textContent = ph.url;
+    btn.hidden = false;
+  }).catch(function () {});
+  btn.addEventListener('click', function () { player.pause(); dlg.showModal(); });
+  document.getElementById('phoneclose').addEventListener('click', function () { dlg.close(); });
+  dlg.addEventListener('click', function (e) { if (e.target === dlg) dlg.close(); });
+})();
+
 document.addEventListener('keydown', function (e) {
+  if (document.getElementById('phonedlg').open) return;
   var inField = e.target && (e.target.tagName === 'TEXTAREA' ||
     (e.target.tagName === 'INPUT' && !/^(radio|checkbox|file|button)$$/.test(e.target.type)));
   if (inField) {
@@ -1498,6 +1865,7 @@ document.addEventListener('keydown', function (e) {
   gestured = true;
   switch (e.key) {
     case 'Escape': hideLookup(); closeEditPanel(); break;
+    case '?': toggleKeys(); break;
     case 'e': e.preventDefault(); openEditPanel(); break;
     case ' ': e.preventDefault(); togglePlay(); break;
     case 's': seek(5); break;
@@ -1665,6 +2033,16 @@ SUMMARY_CARD_TEMPLATE = """<section class="card" data-id="__summary" data-kind="
 """
 
 
+REFUSED_PAGE = (
+    "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>Review sheet</title><body style='font:17px/1.5 -apple-system,system-ui,sans-serif;"
+    "background:#f7f6f3;color:#1a1a1a;max-width:34em;margin:15vh auto;padding:0 20px'>"
+    "<h1 style='font-size:22px'>This link is missing its key</h1>"
+    "<p>Each review sheet link ends in a private key, so only you can open it. "
+    "Open the full link Claude gave you, including everything after the question mark.</p>"
+).encode()
+
+
 def script_json(value):
     """JSON that is safe to place inside a <script> element."""
     return json.dumps(value).replace("</", "<\\/")
@@ -1711,6 +2089,8 @@ def main():
     parser.add_argument("--open", action="store_true", help="open the browser")
     parser.add_argument("--host", default="127.0.0.1", help="address to listen on, e.g. the Tailscale IP so a phone can open the sheet")
     parser.add_argument("--public-host", default=None, help="hostname to print in the URL, e.g. the Tailscale machine name")
+    parser.add_argument("--lan", action="store_true",
+                        help="listen on this computer's home network address so a phone on the same Wi-Fi can open the sheet")
     parser.add_argument("--phone", action="store_true",
                         help="listen on this Mac's Tailscale address and print its Tailscale name, so one link works on the Mac and the phone")
     args = parser.parse_args()
@@ -1720,6 +2100,11 @@ def main():
             parser.error("--phone needs Tailscale running; none found")
         args.host, ts_name = found
         args.public_host = args.public_host or ts_name
+    elif args.lan:
+        ip = lan_address()
+        if not ip:
+            parser.error("--lan needs a network connection; no local address found")
+        args.host = ip
     attach_dir = args.out.with_name(args.out.stem + ".attachments")
 
     def load_spec():
@@ -1739,6 +2124,17 @@ def main():
     spec, has_intro, narrations = load_spec()
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    # Every round of one sheet reuses the same port and key, so the link never changes and a page
+    # left open after Send can load the next round by itself.
+    global TOKEN
+    session_path = session_dir() / (
+        "session-" + hashlib.sha256(str(args.items_file.resolve()).encode()).hexdigest()[:16] + ".json"
+    )
+    session = read_session(session_path)
+    if time.time() - session.get("created", 0) < SESSION_KEY_LIFETIME and len(session.get("token", "")) >= 16:
+        TOKEN = session["token"]
+    else:
+        session = {"created": time.time()}
     snap_path = CACHE_DIR / (
         "prev-" + hashlib.sha256(str(args.items_file.resolve()).encode()).hexdigest()[:16] + ".json"
     )
@@ -1852,8 +2248,9 @@ def main():
         """Keep the answers file to the expected shape, with attachments limited to our own folder."""
         items = data.get("items") if isinstance(data.get("items"), dict) else {}
         out = {"items": {}, "general": str(data.get("general") or ""), "submitted": True}
+        known = {str(i["id"]) for i in state["spec"]["items"]}
         for cid, it in items.items():
-            if not isinstance(it, dict):
+            if not isinstance(it, dict) or str(cid) not in known:
                 continue
             entry = {"verdict": str(it.get("verdict") or "iterate"), "comment": str(it.get("comment") or "")}
             files = [f for f in (own_attachment(x) for x in (it.get("attachments") or [])) if f]
@@ -1904,14 +2301,29 @@ def main():
             if not self._host_ok():
                 self._send(421, "text/plain", b"wrong host")
                 return
-            if route.path in ("/", "/index.html"):
-                self._send(200, "text/html; charset=utf-8", state["page"], {"Cache-Control": "no-store"})
-                return
             if route.path == "/favicon.ico":
                 self._send(204, "text/plain", b"")
                 return
             if not self._token_ok(route.query):
-                self._send(403, "text/plain", b"missing or wrong token")
+                if route.path in ("/", "/index.html"):
+                    self._send(403, "text/html; charset=utf-8", REFUSED_PAGE)
+                else:
+                    self._send(403, "text/plain", b"missing or wrong token")
+                return
+            if route.path in ("/", "/index.html"):
+                self._send(200, "text/html; charset=utf-8", state["page"], {"Cache-Control": "no-store"})
+                return
+            if route.path == "/phone":
+                # The link and QR code for opening this sheet on a phone, built from the address the
+                # page was opened at. Nothing is offered when that address only works on this computer.
+                host = (self.headers.get("Host") or "").strip()
+                name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+                if name.strip("[]") in ("localhost", "127.0.0.1", "::1") or args.host.startswith("127."):
+                    body = {"url": None}
+                else:
+                    link = f"http://{host}/?t={TOKEN}"
+                    body = {"url": link, "svg": qr_svg(link)}
+                self._send(200, "application/json", json.dumps(body).encode())
                 return
             if route.path == "/status":
                 maybe_reload()
@@ -1922,6 +2334,7 @@ def main():
                         "audio": dict(audio_status),
                         "version": state["version"],
                         "pending": locked,
+                        "boot": BOOT_ID,
                     }).encode()
                 self._send(200, "application/json", body)
                 return
@@ -1994,6 +2407,10 @@ def main():
             if not self._token_ok(route.query):
                 self._send(403, "text/plain", b"missing or wrong token")
                 return
+            if (parse_qs(route.query).get("b") or [""])[0] != BOOT_ID:
+                # The page belongs to an earlier round at this same link. Never let it write here.
+                self._send(409, "text/plain", b"this page is from an earlier round")
+                return
             if route.path == "/upload":
                 raw = self._body(MAX_UPLOAD)
                 if not raw:
@@ -2065,8 +2482,20 @@ def main():
         def log_message(self, *_):
             pass
 
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    url = f"http://{args.public_host or args.host}:{server.server_address[1]}/"
+    server = None
+    saved_port = session.get("port") if session.get("host") == args.host else None
+    if args.port == 0 and isinstance(saved_port, int):
+        for _ in range(20):   # the previous round's server may still be closing
+            try:
+                server = ThreadingHTTPServer((args.host, saved_port), Handler)
+                break
+            except OSError:
+                time.sleep(0.25)
+    if server is None:
+        server = ThreadingHTTPServer((args.host, args.port), Handler)
+    write_session(session_path, {"token": TOKEN, "port": server.server_address[1], "host": args.host,
+                                 "created": session.get("created", time.time())})
+    url = f"http://{args.public_host or args.host}:{server.server_address[1]}/?t={TOKEN}"
     print(f"Review cards at {url}", flush=True)
     print(f"Edit requests land in {requests_path}", flush=True)
     print(f"Attachments land in {attach_dir}", flush=True)

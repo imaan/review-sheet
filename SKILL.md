@@ -25,7 +25,7 @@ Two variants with the same input and output files:
 1. Write the items JSON in a scratch folder. Each item has `id`, `heading`, `body` (HTML) and an optional `ask` (one short question). Every question you want answered goes in an `ask`, never in chat.
 2. Launch the server as the foreground command of its own background task.
    `python3 ~/.claude/skills/review-sheet/serve_review_cards.py items.json --out round1.json --open`
-   If the user reads on a phone (their instructions may say so) and uses Tailscale, add `--phone`. The server then listens on the computer's Tailscale address and prints its Tailscale name, so one link opens on both. Give the user that link. `--host` and `--public-host` cover other setups.
+   If the user reads on a phone (their instructions may say so), add `--lan` so a phone on the same Wi-Fi can open it, or `--phone` if they use Tailscale (it works away from home too, and prints the Tailscale name so one link opens on both). Give the user the full printed link, including the `?t=` key, because the page refuses to open without it. `--host` and `--public-host` cover other setups. On a computer the page also has a Phone button that shows a QR code for the same link.
    Never start the server with `&` inside a compound command. The wrapper exits, the server is orphaned and you never hear when the user sends.
 3. Straight after launching, watch the edit-requests file (`<items stem>.edit-requests.jsonl`, printed at startup). Create it with `touch` first, then run `tail -n 0 -f <that file>` under a persistent Monitor. This is how edit requests reach you while the user is still reviewing.
 4. Tell the user the sheet is open and end your turn. Do not repeat the items in chat.
@@ -36,7 +36,7 @@ Two variants with the same input and output files:
    - `good` means done. Nothing more is wanted, and the notes box is disabled for it.
    - `change` means the item stays but needs to be fundamentally different.
    - `drop` means it goes.
-8. Later rounds show only what changed. Write the next round's items as just the cards that changed, plus any card a change ripples into. Never serve untouched, already approved cards again. Keep the same items file path across rounds (the change highlighting is keyed by it) and give each round a new `--out` (round2.json, round3.json).
+8. Later rounds show only what changed. Write the next round's items as just the cards that changed, plus any card a change ripples into. Never serve untouched, already approved cards again. Keep the same items file path and the same flags across rounds and give each round a new `--out` (round2.json, round3.json). The next round then comes back at the same link, and the page the user left open loads it by itself, so say the next round is ready rather than sending a new link (still include the link in case they closed the tab).
 9. When a round comes back all good, fold the approved copy back into whatever the sheet was drafted from, so the two cannot drift apart.
 
 ## Edit requests during a review
@@ -58,6 +58,8 @@ Every card, the last card and the edit panel have an attach button. On a phone i
 Touch devices get large Back and Next buttons (Next becomes Send on the last card) and swiping between cards. Each card scrolls as one column, image grids stack, and the edit panel opens from the bottom of the screen. Progress is saved on every change, so a tab the phone reloads in the background comes back where it was. Adding `?touch=1` to the link forces touch mode for testing on a computer.
 
 ## Keys on a computer
+
+The list of shortcuts is hidden until the user presses the Keys button or `?`.
 
 - Space plays or pauses. A and S go back or ahead five seconds. Comma and full stop make it slower or faster.
 - Arrows or J and K move between cards. Enter goes to the next card and sends from the last one.

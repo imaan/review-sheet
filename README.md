@@ -2,6 +2,10 @@
 
 Answer Claude one card at a time, on your phone or your computer, instead of replying to a wall of text.
 
+[Try the demo on your phone](https://imaan.github.io/review-sheet/). It runs in your browser and nothing you do leaves it.
+
+<p><img src="docs/demo.gif" width="320" alt="A phone going through review cards. A card is read aloud, Change is tapped, a note and a photo are added, and the answers are sent back to Claude."></p>
+
 When Claude has several things it needs your reaction to (ideas, feedback, a plan, a draft with problems), it usually sends one long message and you reply with one long message back. Points get missed and it is hard work, especially on a phone. Review Sheet is a skill for Claude Code that turns those points into cards. Each card holds one point and is read aloud. You press a button only if you want something other than "carry on", add a note, a photo or a file if it helps, and swipe to the next. When you press Send, your answers go straight back to the Claude session.
 
 <p>
@@ -17,7 +21,8 @@ When Claude has several things it needs your reaction to (ideas, feedback, a pla
 - Three buttons, good, change and drop. Pressing nothing means "keep going with this", so you only press when you want something else.
 - Attach photos, screenshots or files to any card. On a phone that opens the camera or your photo library. On a computer you can paste a screenshot or drop a file.
 - Ask for an edit to one card while you keep reviewing the others. Claude changes it while you read, the page updates in place, and the changed part is highlighted.
-- Each new round shows only the cards that changed.
+- Each new round shows only the cards that changed, at the same link. Leave the page open after you send and the next round appears by itself.
+- To move to your phone, press Phone and point the camera at the QR code.
 - Works on a phone with big buttons and swiping, and on a computer from the keyboard.
 - Nothing leaves your machine. The page is served by a small Python script on your own computer, and your answers and files are saved next to the sheet.
 
@@ -28,7 +33,8 @@ When Claude has several things it needs your reaction to (ideas, feedback, a pla
 - [Claude Code](https://claude.com/claude-code).
 - Python 3.9 or newer. Nothing else to install for the sheet itself.
 - For the natural voice, [uv](https://docs.astral.sh/uv/) and a network connection (it runs edge-tts on demand). Without them it uses the Mac's built-in voice, and failing that, your browser's voice.
-- To open sheets on your phone, [Tailscale](https://tailscale.com) on both the computer and the phone. It is free for personal use and keeps the page private to your own devices.
+- To open sheets on your phone at home, nothing extra. The phone and the computer just need to be on the same Wi-Fi.
+- To open them on your phone anywhere else, [Tailscale](https://tailscale.com) on both. It is free for personal use and keeps the page private to your own devices.
 
 ## Install
 
@@ -51,8 +57,10 @@ Claude writes the cards, starts the sheet and gives you a link. Open it, go thro
 If you read on your phone, add a line like this to your `~/.claude/CLAUDE.md` so Claude always gives you a link that works there.
 
 ```
-I read on my phone. When you start a review sheet, launch it with --phone and give me the link.
+I read on my phone. When you start a review sheet, launch it with --lan and give me the link.
 ```
+
+Use `--phone` in place of `--lan` if you use Tailscale and want the link to work away from home too.
 
 ## What the buttons mean
 
@@ -68,19 +76,19 @@ python3 ~/.claude/skills/review-sheet/serve_review_cards.py \
   ~/.claude/skills/review-sheet/examples/commute-film.json --out /tmp/answers.json --open
 ```
 
-Add `--phone` to open it on your phone over Tailscale. Your answers land in `/tmp/answers.json` when you press Send.
+Add `--lan` to open it on your phone over your Wi-Fi, or `--phone` to open it over Tailscale. Your answers land in `/tmp/answers.json` when you press Send.
 
 ## How it works
 
-`serve_review_cards.py` is a single Python file with no dependencies. Claude writes a small JSON file of cards (a heading, an HTML body and an optional question each), and the script serves them as one page. Narration is generated per card in the background and cached. The page checks for changes to the JSON file every couple of seconds, so Claude can edit cards while you are reading them. When you press Send, the script writes your answers to a JSON file and exits, which tells Claude you are done. Attachments are saved in a folder beside that file and listed by path in your answers.
+`serve_review_cards.py` is a single Python file with no dependencies. Claude writes a small JSON file of cards (a heading, an HTML body and an optional question each), and the script serves them as one page. Narration is generated per card in the background and cached. The page checks for changes to the JSON file every couple of seconds, so Claude can edit cards while you are reading them. When you press Send, the script writes your answers to a JSON file and exits, which tells Claude you are done. Attachments are saved in a folder beside that file and listed by path in your answers. The next round of the same sheet reuses the same port and private key, so the page you left open finds it and loads it.
 
 `SKILL.md` is what Claude reads. It covers the round-by-round process, how to read the answers and how to write cards that are easy to listen to.
 
-Run `python3 tests/smoke_test.py` to check everything works on your machine.
+Run `python3 tests/smoke_test.py` to check everything works on your machine. The web demo in `docs/` is the same page with a small stand-in for the server, built by `python3 tools/build_demo.py`.
 
 ## Privacy
 
-The server listens only on your own computer by default (`127.0.0.1`). With `--phone` it listens on your Tailscale address, which only your own devices can reach. Do not bind it to a public address, because the page has no login.
+The server listens only on your own computer by default (`127.0.0.1`). With `--phone` it listens on your Tailscale address, which only your own devices can reach. With `--lan` it listens on your home network, where other devices could reach it, so every link carries a private key and the page refuses to open without it. The connection is not encrypted, so use `--lan` on Wi-Fi you trust, not in a café. Never bind it to a public address.
 
 ## Licence
 
