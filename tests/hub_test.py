@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""End-to-end check of the hub with no browser and no network.
+
+Starts a hub in a throwaway home folder, posts two rounds of a sheet through the normal command,
+answers them over HTTP, then checks the inbox, history, snooze and finish.
+
+    python3 tests/hub_test.py
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = str(ROOT / "serve_review_cards.py")
+
+
+def get(url, data=None, ctype="application/json"):
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": ctype} if data is not None else {})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def main():
+    work = Path(tempfile.mkdtemp(prefix="review-hub-test-"))
+    env = dict(os.environ, HOME=str(work), REVIEW_SHEET_TTS="browser")
+    env.pop("REVIEW_SHEET_BROWSER", None)
+    items = work / "items.json"
+    items.write_text((ROOT / "examples" / "commute-film.json").read_text())
+    procs = []
+    try:
+        hub = subprocess.Popen([sys.executable, SCRIPT, "--hub"], stdout=subprocess.PIPE, text=True, env=env, cwd=work)
+        procs.append(hub)
+        m = re.search(r"(http://\S+?)/\?t=(\S+)", hub.stdout.readline())
+        assert m, "hub printed no link"
+        base, token = m.group(1), m.group(2)
+
+        status, page = get(base + "/")
+        assert status == 200 and b"Open the full link once" in page, "home screen start page missing"
+        status, page = get(f"{base}/?t={token}")
+        assert status == 200 and b"Waiting for you" in page, "inbox did not render"
+        assert get(f"{base}/api/threads")[0] == 403, "thread list served without the key"
+        assert get(f"{base}/api/admin/post", b"{}")[0] == 403, "admin API open without the admin key"
+
+        def post_round(n):
+            out = work / f"round{n}.json"
+            p = subprocess.Popen([sys.executable, SCRIPT, str(items), "--out", str(out)],
+                                 stdout=subprocess.PIPE, text=True, env=env, cwd=work)
+            procs.append(p)
+            line = p.stdout.readline()
+            mm = re.search(r"(http://\S+/t/([0-9a-f]{10}))/\?t=", line)
+            assert mm, f"client printed no thread link: {line!r}"
+            return p, out, mm.group(1), mm.group(2)
+
+        p1, out1, turl, tid = post_round(1)
+        assert turl.startswith(base), "the thread is not on the hub"
+        status, page = get(f"{turl}/?t={token}")
+        assert status == 200 and b"Morning commute film" in page
+        assert f'var BASE = "/t/{tid}"'.encode() in page, "sheet page does not know its path"
+        threads = json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"]
+        assert threads[0]["state"] == "waiting" and threads[0]["id"] == tid
+
+        boot1 = json.loads(get(f"{turl}/status?t={token}")[1])["boot"]
+        answers = {"items": {"opening": {"verdict": "change", "comment": "Start on the platform clock"}},
+                   "general": "Nice", "submitted": True}
+        status, _ = get(f"{turl}/submit?t={token}&b={boot1}", json.dumps(answers).encode())
+        assert status == 200
+        assert "Comments written" in p1.stdout.read(), "client did not finish after Send"
+        assert json.loads(out1.read_text())["items"]["opening"]["verdict"] == "change"
+        t = json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"][0]
+        assert t["state"] == "working" and t["history"][-1]["answers"][0]["comment"] == "Start on the platform clock"
+        assert "platform clock" in t["text"], "answers are not searchable"
+
+        # Second round: same thread, new round id, so a waiting page reloads into it.
+        p2, out2, turl2, tid2 = post_round(2)
+        assert tid2 == tid, "next round opened a new thread"
+        boot2 = json.loads(get(f"{turl}/status?t={token}")[1])["boot"]
+        assert boot2 != boot1
+        assert "platform clock" in json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"][0]["text"], "a new round lost the searchable answers"
+        assert get(f"{turl}/submit?t={token}&b={boot1}", b"{}")[0] == 409, "stale page could submit"
+
+        assert json.loads(get(f"{base}/api/snooze?t={token}", json.dumps({"id": tid, "until": 9e9}).encode())[1])["ok"]
+        assert json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"][0]["snoozed_until"] > 0
+
+        p2.kill()
+        fin = subprocess.run([sys.executable, SCRIPT, str(items), "--finish"], capture_output=True, text=True, env=env, cwd=work)
+        assert "finished" in fin.stdout, fin.stdout + fin.stderr
+        assert json.loads(get(f"{turl}/status?t={token}")[1]).get("finished") is True
+        print(f"ok  (files in {work})")
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+
+
+if __name__ == "__main__":
+    main()

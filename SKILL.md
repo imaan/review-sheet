@@ -42,6 +42,10 @@ Two variants with the same input and output files:
 9. When a round comes back all good, fold the approved copy back into whatever the sheet was drafted from, so the two cannot drift apart.
 10. When the review is over (no more rounds), run `python3 ~/.claude/skills/review-sheet/serve_review_cards.py items.json --finish` with the same `--lan` or `--phone` flag, as a background task. The page the user left open stops waiting and says the review is finished. It exits on its own within fifteen minutes.
 
+## The hub
+
+If the user runs the hub (`serve_review_cards.py --install-hub`), every sheet from every session lands in one inbox at one link, and the user may never need the link you print. Nothing changes for you. The same command posts the sheet to the hub instead of serving it, prints the thread's link, writes edit requests and attachments to the same places, and exits when the user presses Send, exactly like a standalone sheet. `--finish` tells the hub the thread is finished. `--lan` and `--phone` are ignored while a hub is running, since the hub has its own address. `--standalone` serves a sheet on its own even when a hub is running. The hub keeps finished threads, with the user's answers, as searchable history.
+
 ## Edit requests during a review
 
 The pencil button (or the `e` key) opens a panel where the user asks for a change to the current card, or a general change from the first or last card. They can attach files to the request too. The request is added to the edit-requests file as a line `{ts, card_id, text, attachments}` and the card locks with a banner while the user keeps reviewing the others.

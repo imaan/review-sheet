@@ -121,8 +121,8 @@ def main():
 
     rs.BOOT_ID = "demo"
     rs.TOKEN = ""
-    page = rs.build_page(rs.mark_spec(spec, None), True, narr)
-    real_with_t = "function withT(u) { return u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN) + '&b=' + BOOT_ID; }"
+    page = rs.build_page(rs.mark_spec(spec, None), True, narr, {"source": "Review Sheet demo", "round": ""})
+    real_with_t = "function withT(u) { return BASE + u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN) + '&b=' + BOOT_ID; }"
     assert page.count(real_with_t) == 1, "withT changed; update the demo builder"
     page = page.replace(real_with_t, "function withT(u) { return window.demoUrl(u); }")
     shim = SHIM.replace("__AUDIO__", json.dumps(status)).replace("__REPO__", REPO)

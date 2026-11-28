@@ -68,6 +68,7 @@ header .nav button {
   cursor: pointer;
 }
 header .nav button:hover { color: var(--fg); }
+.hubback { color: var(--muted); text-decoration: none; font-size: 14px; white-space: nowrap; min-height: 44px; display: inline-flex; align-items: center; padding-right: 6px; }
 main {
   flex: 1; min-height: 0; width: 100%; max-width: 860px;
   margin: 0 auto; padding: 0 22px; display: flex;
@@ -514,6 +515,7 @@ button, label, a, .lookup { -webkit-tap-highlight-color: transparent; touch-acti
 </style>
 
 <header>
+  <a id="hubback" class="hubback" hidden>&#8249; Threads</a>
   <div class="sheet-title">Morning commute film, round 1</div>
   <div class="progress" id="progress"></div>
   <div class="nav">
@@ -534,11 +536,11 @@ button, label, a, .lookup { -webkit-tap-highlight-color: transparent; touch-acti
   <button type="button" id="phoneclose">Done</button>
 </dialog>
 <main id="main">
-<style>:root { --project: #557d2c; }</style>
+<style>:root { --project: #6b7d2c; }</style>
 <section class="card" data-id="__intro" data-kind="intro">
 <div class="card-frame">
 <div class="cover">
-<div class="eyebrow"></div>
+<div class="eyebrow"><b>Review Sheet demo</b></div>
 <h2>Morning commute film, round 1</h2>
 <div class="count">5 cards &middot; about 3 min to go through</div>
 <div class="bottom">
@@ -740,6 +742,8 @@ var TOUCH = document.documentElement.classList.contains('touch');
 var BOOT_ID = "demo";
 /* Every request carries this run's secret, so other web pages open in the same browser cannot post answers or files. */
 var TOKEN = "";
+var BASE = "";   /* "" for a sheet on its own, "/t/<id>" inside the hub */
+var HUB = false;
 function withT(u) { return window.demoUrl(u); }
 var cards = Array.prototype.slice.call(document.querySelectorAll('.card'));
 var ITEM_IDS = ["opening", "voice", "stranger", "ending", "shoot"];
@@ -1619,6 +1623,8 @@ document.getElementById('main').addEventListener('input', function (e) {
   ta.style.height = 'auto';
   ta.style.height = Math.min(ta.scrollHeight + 2, window.innerHeight * 0.5) + 'px';
 });
+
+if (HUB) { var hb = document.getElementById('hubback'); hb.href = '/?t=' + encodeURIComponent(TOKEN); hb.hidden = false; }
 
 /* Keyboard shortcuts: hidden by default so a first-time reader sees only the card. */
 function toggleKeys(force) {

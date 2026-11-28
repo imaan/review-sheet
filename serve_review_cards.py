@@ -616,6 +616,7 @@ header .nav button {
   cursor: pointer;
 }
 header .nav button:hover { color: var(--fg); }
+.hubback { color: var(--muted); text-decoration: none; font-size: 14px; white-space: nowrap; min-height: 44px; display: inline-flex; align-items: center; padding-right: 6px; }
 main {
   flex: 1; min-height: 0; width: 100%; max-width: 860px;
   margin: 0 auto; padding: 0 22px; display: flex;
@@ -994,6 +995,7 @@ button, label, a, .lookup { -webkit-tap-highlight-color: transparent; touch-acti
 </head>
 <body>
 <header>
+  <a id="hubback" class="hubback" hidden>&#8249; Threads</a>
   <div class="sheet-title">$title</div>
   <div class="progress" id="progress"></div>
   <div class="nav">
@@ -1039,7 +1041,9 @@ var TOUCH = document.documentElement.classList.contains('touch');
 var BOOT_ID = $boot_id_json;
 /* Every request carries this run's secret, so other web pages open in the same browser cannot post answers or files. */
 var TOKEN = $token_json;
-function withT(u) { return u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN) + '&b=' + BOOT_ID; }
+var BASE = $base_json;   /* "" for a sheet on its own, "/t/<id>" inside the hub */
+var HUB = $hub_json;
+function withT(u) { return BASE + u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN) + '&b=' + BOOT_ID; }
 var cards = Array.prototype.slice.call(document.querySelectorAll('.card'));
 var ITEM_IDS = $item_ids_json;
 var NARR = $narr_json;
@@ -1919,6 +1923,8 @@ document.getElementById('main').addEventListener('input', function (e) {
   ta.style.height = Math.min(ta.scrollHeight + 2, window.innerHeight * 0.5) + 'px';
 });
 
+if (HUB) { var hb = document.getElementById('hubback'); hb.href = '/?t=' + encodeURIComponent(TOKEN); hb.hidden = false; }
+
 /* Keyboard shortcuts: hidden by default so a first-time reader sees only the card. */
 function toggleKeys(force) {
   var on = typeof force === 'boolean' ? force : !document.documentElement.classList.contains('keys-on');
@@ -2148,33 +2154,255 @@ def script_json(value):
     return json.dumps(value).replace("</", "<\\/")
 
 
-def project_colour(spec):
+def project_colour(spec, source=""):
     """The sheet's colour: spec "color" if it is a #rrggbb value, else one derived from the thread's name,
     so every sheet from the same project looks the same."""
     import colorsys
     c = str(spec.get("color") or "")
     if re.fullmatch(r"#[0-9a-fA-F]{6}", c):
         return c
-    name = SHEET_LABEL["source"] or spec.get("title", "")
+    name = source or spec.get("source") or spec.get("title", "")
     hue = int(hashlib.sha256(name.encode()).hexdigest()[:4], 16) / 65536
     r, g, b = colorsys.hls_to_rgb(hue, 0.33, 0.48)
     return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
 
 
-SHEET_LABEL = {"source": "", "round": ""}   # shown on the title card so the reader knows which thread this is
 
 
-def build_page(spec, has_intro, narr=None):
+HUB_ICON = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180"><rect width="180" height="180" rx="40" fill="#1b1c1f"/>'
+            b'<rect x="42" y="50" width="96" height="16" rx="8" fill="#5b8def"/><rect x="42" y="82" width="96" height="16" rx="8" fill="#e9e7e2"/>'
+            b'<rect x="42" y="114" width="60" height="16" rx="8" fill="#e9e7e2"/></svg>')
+
+HUB_MANIFEST = json.dumps({
+    "name": "Review Sheet", "short_name": "Review", "start_url": "/", "display": "standalone",
+    "background_color": "#f6f5f2", "theme_color": "#f6f5f2",
+    "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
+}).encode()
+
+# The home screen icon opens "/" without the key. This page has no secrets: it finds the key this
+# browser saved when the full link was first opened, and goes there.
+HUB_BOOT_PAGE = b"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Review Sheet</title><link rel="manifest" href="/manifest.webmanifest">
+<body style="font:17px/1.5 -apple-system,system-ui,sans-serif;background:#f6f5f2;color:#1b1c1f;max-width:34em;margin:15vh auto;padding:0 20px">
+<script>
+try { var k = localStorage.getItem('rs-hub-key'); if (k) location.replace('/?t=' + encodeURIComponent(k)); } catch (e) {}
+</script>
+<h1 style="font-size:22px">Open the full link once</h1>
+<p>This page needs the private link from your computer, the one that ends in a key. Open it once on this device and it is remembered.</p>
+"""
+
+HUB_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Review">
+<meta name="theme-color" content="#f6f5f2">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon.svg">
+<title>Review Sheet</title>
+<style>
+:root { --bg: #f6f5f2; --surface: #fff; --ink: #1b1c1f; --muted: #6a6c72; --line: #e3e1dc; --accent: #2d5be3;
+  --good: #1e7a46; --warn: #9a6a12; --warn-bg: #fbf3e3; color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+.wrap { max-width: 760px; margin: 0 auto; padding: calc(18px + env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 40px max(16px, env(safe-area-inset-left, 0px)); }
+button, input { font: inherit; }
+button { cursor: pointer; }
+button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+h1 { font-size: 28px; line-height: 1.1; letter-spacing: -.01em; margin: 0; }
+.conn { font-size: 13px; color: var(--good); display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.conn i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.conn.off { color: var(--warn); }
+.sub { color: var(--muted); font-size: 14px; margin: 6px 0 14px; }
+.offline { display: none; background: var(--warn-bg); border: 1px solid #ecd9b0; color: #5e4310; border-radius: 12px; padding: 10px 12px; font-size: 14px; margin-bottom: 12px; }
+.offline.show { display: block; }
+.tools { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.tools input { flex: 1 1 200px; min-height: 40px; border: 1px solid var(--line); border-radius: 10px; padding: 0 12px; background: var(--surface); font-size: 16px; }
+.chip { border: 1px solid var(--line); background: var(--surface); color: var(--muted); border-radius: 999px; min-height: 36px; padding: 0 12px; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; }
+.chip[aria-pressed="true"] { color: var(--ink); border-color: var(--ink); }
+.chip i { width: 10px; height: 10px; border-radius: 3px; background: var(--c, var(--muted)); }
+.group { margin: 0 0 22px; }
+.group h2 { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+.row { position: relative; display: grid; grid-template-columns: 10px 1fr auto; gap: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px 12px 12px; margin-bottom: 8px; }
+.row .bar { border-radius: 6px; background: var(--c); }
+.row a.open { position: absolute; inset: 0; border-radius: 14px; }
+.row .what { min-width: 0; }
+.row .proj { font-size: 13px; color: var(--muted); }
+.row .title { font-weight: 600; line-height: 1.3; margin: 2px 0 3px; overflow-wrap: anywhere; }
+.row .meta { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.row .side { display: flex; flex-direction: column; align-items: flex-end; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.badge { background: var(--accent); color: #fff; border-radius: 999px; font-size: 12px; font-weight: 600; padding: 1px 8px; }
+.row.working, .row.finished { opacity: .8; }
+.row.interrupted { background: var(--warn-bg); border-color: #ecd9b0; }
+.spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--muted); display: inline-block; vertical-align: -1px; animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+.later { position: relative; z-index: 1; border: 1px solid var(--line); background: var(--surface); color: var(--muted); border-radius: 8px; font-size: 12px; min-height: 28px; padding: 0 8px; }
+.menu { position: absolute; right: 8px; top: 100%; z-index: 5; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 30px rgba(20,20,30,.12); padding: 4px; display: grid; min-width: 170px; }
+.menu button { text-align: left; background: none; border: 0; border-radius: 6px; padding: 9px 10px; font-size: 14px; color: var(--ink); }
+.menu button:hover { background: var(--bg); }
+.empty { color: var(--muted); background: var(--surface); border: 1px dashed var(--line); border-radius: 14px; padding: 22px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top"><h1>Waiting for you</h1><span class="conn" id="conn"><i></i><span>Mac connected</span></span></div>
+  <p class="sub" id="sub"></p>
+  <div class="offline" id="offline">Can't reach the Mac. It may be asleep or off Wi-Fi. Threads come back as soon as it is reachable, and nothing you answered is lost.</div>
+  <div class="tools">
+    <input id="q" type="search" placeholder="Search threads and your answers" aria-label="Search threads and your answers">
+  </div>
+  <div class="tools" id="projects" aria-label="Filter by project"></div>
+  <div id="list"></div>
+</div>
+<script>
+'use strict';
+var TOKEN = __TOKEN__;
+try { localStorage.setItem('rs-hub-key', TOKEN); } catch (e) {}
+var threads = [], now = Date.now() / 1000, project = '', showSnoozed = false, openMenu = null;
+function q(u) { return u + (u.indexOf('?') < 0 ? '?' : '&') + 't=' + encodeURIComponent(TOKEN); }
+function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+function ago(t) {
+  var s = Math.max(0, now - t);
+  if (s < 60) return 'now'; if (s < 3600) return Math.round(s / 60) + ' min';
+  if (s < 86400) return Math.round(s / 3600) + ' h'; return Math.round(s / 86400) + ' d';
+}
+function load() {
+  fetch(q('/api/threads'), { cache: 'no-store' }).then(function (r) { if (!r.ok) throw 0; return r.json(); }).then(function (d) {
+    threads = d.threads; now = d.now; setConn(true); render();
+  }).catch(function () { setConn(false); });
+}
+function setConn(ok) {
+  var c = document.getElementById('conn');
+  c.classList.toggle('off', !ok); c.querySelector('span').textContent = ok ? 'Mac connected' : 'Mac offline';
+  document.getElementById('offline').classList.toggle('show', !ok);
+}
+function row(t) {
+  var snoozed = t.snoozed_until > now;
+  var badge = snoozed ? '<span>snoozed</span>'
+    : t.state === 'working' ? '<span><span class="spin" aria-hidden="true"></span> working</span>'
+    : t.state === 'finished' ? '<span>finished</span>'
+    : t.state === 'interrupted' ? '<span class="badge" style="background:var(--warn)">reconnecting</span>'
+    : '<span class="badge">' + t.cards + '</span>';
+  var meta = t.state === 'working' ? 'Claude is on the next round'
+    : t.state === 'finished' ? 'Review finished' + (t.history && t.history.length ? ', ' + t.history.length + (t.history.length === 1 ? ' round' : ' rounds') : '')
+    : t.state === 'interrupted' ? 'The hub restarted. Its session will send it again.'
+    : t.cards + (t.cards === 1 ? ' card' : ' cards') + (t.round ? ', ' + esc(t.round) : '');
+  var later = (t.state === 'waiting' && !snoozed) ? '<button class="later" data-later="' + t.id + '" aria-haspopup="true">Later</button>'
+    : snoozed ? '<button class="later" data-wake="' + t.id + '">Bring back</button>' : '';
+  return '<div class="row ' + t.state + '" style="--c:' + esc(t.colour) + '"><a class="open" href="' + q('/t/' + t.id + '/') + '" aria-label="Open ' + esc(t.title) + '"></a>' +
+    '<span class="bar" aria-hidden="true"></span><span class="what"><span class="proj">' + esc(t.source || 'thread') + '</span>' +
+    '<div class="title">' + esc(t.title) + '</div><span class="meta">' + meta + '</span></span>' +
+    '<span class="side"><span>' + ago(t.updated) + '</span>' + badge + later + '</span></div>';
+}
+function render() {
+  var text = document.getElementById('q').value.trim().toLowerCase();
+  var shown = threads.filter(function (t) {
+    if (project && t.source !== project) return false;
+    if (text && (t.title + ' ' + t.source + ' ' + (t.text || '')).toLowerCase().indexOf(text) < 0) return false;
+    return true;
+  });
+  var snoozed = shown.filter(function (t) { return t.snoozed_until > now && t.state === 'waiting'; });
+  var waiting = shown.filter(function (t) { return (t.state === 'waiting' || t.state === 'interrupted') && !(t.snoozed_until > now); });
+  var working = shown.filter(function (t) { return t.state === 'working'; });
+  var finished = shown.filter(function (t) { return t.state === 'finished'; });
+  document.getElementById('sub').textContent = waiting.length === 0 ? 'Nothing needs you right now.'
+    : waiting.length === 1 ? 'One thread needs you.' : waiting.length + ' threads need you.';
+  var sources = {};
+  threads.forEach(function (t) { if (t.source) sources[t.source] = t.colour; });
+  var pj = document.getElementById('projects');
+  var names = Object.keys(sources).sort();
+  pj.innerHTML = names.length > 1 ? '<button class="chip" data-project="" aria-pressed="' + (!project) + '">All projects</button>' +
+    names.map(function (n) { return '<button class="chip" data-project="' + esc(n) + '" aria-pressed="' + (project === n) + '" style="--c:' + esc(sources[n]) + '"><i></i>' + esc(n) + '</button>'; }).join('') : '';
+  var html = '';
+  html += waiting.length ? '<div class="group">' + waiting.map(row).join('') + '</div>'
+    : '<div class="group"><div class="empty">' + (text || project ? 'No threads match.' : 'When a session sends you a sheet, it shows up here.') + '</div></div>';
+  if (working.length) html += '<div class="group"><h2>Claude is working</h2>' + working.map(row).join('') + '</div>';
+  if (snoozed.length) html += '<div class="group"><h2>Snoozed</h2>' + snoozed.map(row).join('') + '</div>';
+  if (finished.length) html += '<div class="group"><h2>Finished</h2>' + finished.map(row).join('') + '</div>';
+  document.getElementById('list').innerHTML = html;
+}
+function snooze(id, until) {
+  fetch(q('/api/snooze'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id, until: until }) })
+    .then(load).catch(function () { setConn(false); });
+}
+document.addEventListener('click', function (e) {
+  var b = e.target.closest('button');
+  if (openMenu && (!b || !b.closest('.menu'))) { openMenu.remove(); openMenu = null; if (b && b.dataset.later) return; }
+  if (!b) return;
+  if (b.dataset.project !== undefined) { project = b.dataset.project; render(); return; }
+  if (b.dataset.wake) { snooze(b.dataset.wake, 0); return; }
+  if (b.dataset.later) {
+    e.preventDefault();
+    var d = new Date(), eve = new Date(), morn = new Date();
+    eve.setHours(18, 0, 0, 0); if (eve <= d) eve.setDate(eve.getDate() + 1);
+    morn.setDate(morn.getDate() + 1); morn.setHours(9, 0, 0, 0);
+    var m = document.createElement('div'); m.className = 'menu'; m.setAttribute('role', 'menu');
+    [['In an hour', Date.now() / 1000 + 3600], ['This evening', eve / 1000], ['Tomorrow morning', morn / 1000]].forEach(function (o) {
+      var x = document.createElement('button'); x.textContent = o[0]; x.setAttribute('role', 'menuitem');
+      x.addEventListener('click', function () { snooze(b.dataset.later, o[1]); });
+      m.appendChild(x);
+    });
+    b.parentNode.style.position = 'relative'; b.parentNode.appendChild(m); openMenu = m;
+  }
+});
+document.getElementById('q').addEventListener('input', render);
+document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') load(); });
+load();
+setInterval(load, 3000);
+</script>
+</body>
+</html>
+"""
+
+THREAD_GONE_PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Review thread</title>
+<body style="font:16px/1.55 -apple-system,system-ui,sans-serif;background:#f6f5f2;color:#1b1c1f;max-width:40em;margin:0 auto;padding:24px 18px">
+<p><a href="/" id="back" style="color:#6a6c72;text-decoration:none">&#8249; All threads</a></p>
+<h1 id="h" style="font-size:24px;line-height:1.2;margin:8px 0 6px"></h1>
+<p id="s" style="color:#6a6c72;margin:0 0 22px"></p>
+<div id="hist"></div>
+<script>
+var TOKEN = "__TOKEN__", id = location.pathname.split('/')[2];
+document.getElementById('back').href = '/?t=' + encodeURIComponent(TOKEN);
+function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+var label = { good: 'Good as is', change: 'Change', drop: 'Drop', iterate: 'Keep going' };
+function load() {
+  fetch('/api/threads?t=' + encodeURIComponent(TOKEN), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
+    var t = d.threads.filter(function (x) { return x.id === id; })[0];
+    if (!t) { document.getElementById('h').textContent = 'This thread is gone'; return; }
+    if (t.live) { location.reload(); return; }
+    document.getElementById('h').textContent = t.title;
+    document.getElementById('s').textContent = t.state === 'finished' ? 'This review is finished. Here is what you answered.'
+      : 'Waiting for its session to send it again. This page opens it when it arrives.';
+    document.getElementById('hist').innerHTML = (t.history || []).slice().reverse().map(function (h) {
+      return '<section style="background:#fff;border:1px solid #e3e1dc;border-radius:14px;padding:14px 16px;margin-bottom:12px;border-top:5px solid ' + esc(t.colour) + '">' +
+        '<div style="font-size:13px;color:#6a6c72">' + esc(h.round || '') + ' ' + new Date(h.at * 1000).toLocaleString() + '</div>' +
+        h.answers.map(function (a) { return '<p style="margin:10px 0 0"><b>' + esc(a.heading) + '</b><br><span style="color:#6a6c72">' + esc(label[a.verdict] || a.verdict) + '</span>' + (a.comment ? '. ' + esc(a.comment) : '') + '</p>'; }).join('') +
+        (h.general ? '<p style="margin:10px 0 0"><b>Anything else</b><br>' + esc(h.general) + '</p>' : '') + '</section>';
+    }).join('');
+  }).catch(function () { document.getElementById('s').textContent = "Can't reach the Mac right now."; });
+}
+load(); setInterval(load, 3000);
+</script>
+"""
+
+
+def build_page(spec, has_intro, narr=None, label=None, boot=None, token=None, base="", hub=False):
+    label = label or {"source": "", "round": ""}
     cards_html = []
     if has_intro:
         n = len(spec["items"])
         words = sum(len(t.split()) for t in (narr or {}).values())
         minutes = max(1, round(words / 150 + n * 0.3))
-        parts = [f"<b>{html.escape(SHEET_LABEL['source'])}</b>"] if SHEET_LABEL["source"] else []
-        if SHEET_LABEL["round"]:
-            parts.append(html.escape(SHEET_LABEL["round"]))
+        parts = [f"<b>{html.escape(label['source'])}</b>"] if label["source"] else []
+        if label["round"]:
+            parts.append(html.escape(label["round"]))
         recap = "".join(x for x in (spec.get("recap", ""), spec.get("intro", "")) if x)
-        cards_html.append(f'<style>:root {{ --project: {project_colour(spec)}; }}</style>')
+        cards_html.append(f'<style>:root {{ --project: {project_colour(spec, label["source"])}; }}</style>')
         cards_html.append(INTRO_CARD_TEMPLATE.format(
             eyebrow=" &middot; ".join(parts),
             title=html.escape(spec["title"]),
@@ -2202,8 +2430,10 @@ def build_page(spec, has_intro, narr=None):
         item_ids_json=script_json([i["id"] for i in spec["items"]]),
         narr_json=script_json(narr or {}),
         attach_json=script_json(ATTACH_HTML),
-        boot_id_json=json.dumps(BOOT_ID),
-        token_json=json.dumps(TOKEN),
+        boot_id_json=json.dumps(boot or BOOT_ID),
+        token_json=json.dumps(token or TOKEN),
+        base_json=json.dumps(base),
+        hub_json=json.dumps(bool(hub)),
     )
 
 
@@ -2291,137 +2521,115 @@ def open_in_browser(url):
     webbrowser.open(url)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("items_file", type=Path)
-    parser.add_argument("--out", type=Path, help="where the answers are written when the user presses Send")
-    parser.add_argument("--finish", action="store_true",
-                        help="tell a page left open on this sheet that there are no more rounds, then exit")
-    parser.add_argument("--port", type=int, default=0, help="0 = pick a free port")
-    parser.add_argument("--open", action="store_true", help="open the browser")
-    parser.add_argument("--host", default="127.0.0.1", help="address to listen on, e.g. the Tailscale IP so a phone can open the sheet")
-    parser.add_argument("--public-host", default=None, help="hostname to print in the URL, e.g. the Tailscale machine name")
-    parser.add_argument("--lan", action="store_true",
-                        help="listen on this computer's home network address so a phone on the same Wi-Fi can open the sheet")
-    parser.add_argument("--phone", action="store_true",
-                        help="listen on this Mac's Tailscale address and print its Tailscale name, so one link works on the Mac and the phone")
-    args = parser.parse_args()
-    if args.finish:
-        serve_finished(args)
-        return
-    if args.phone:
-        found = tailscale_address()
-        if not found:
-            parser.error("--phone needs Tailscale running; none found")
-        args.host, ts_name = found
-        args.public_host = args.public_host or ts_name
-    elif args.lan:
-        ip = lan_address()
-        if not ip:
-            parser.error("--lan needs a network connection; no local address found")
-        args.host = ip
-    if not args.out:
-        parser.error("--out is required")
-    attach_dir = args.out.with_name(args.out.stem + ".attachments")
+def _host_name(host_header):
+    host = (host_header or "").strip()
+    return host.rsplit(":", 1)[0] if not host.endswith("]") else host
 
-    def load_spec():
-        spec = json.loads(args.items_file.read_text())
-        cwd = Path.cwd()
-        SHEET_LABEL["source"] = str(spec.get("source") or ("" if cwd == Path.home() else cwd.name))
-        intro_text = strip_html(spec.get("intro", ""))
-        has_intro = True   # every sheet opens on a title card
-        narr = {}
-        for item in spec["items"]:
-            narr[item["id"]] = narration_for(item)
-        narr["__summary"] = (
-            "Last card. Anything else on your mind, then send it all back."
+
+class Sheet:
+    """One review sheet: its cards, narration, attachments, edit requests and answers.
+
+    A standalone server holds one Sheet at "/". The hub holds one per thread at "/t/<id>"."""
+
+    def __init__(self, items_file, out, cwd, executor, token, base="", hub=False, on_submit=None):
+        self.items_file = Path(items_file)
+        self.out = Path(out)
+        self.cwd = Path(cwd)
+        self.executor = executor
+        self.token = token
+        self.base = base
+        self.hub = hub
+        self.on_submit = on_submit
+        self.boot = secrets.token_hex(6)
+        self.finished = False
+        self.submitted = False
+        self.attach_dir = self.out.with_name(self.out.stem + ".attachments")
+        self.requests_path = self.items_file.with_name(self.items_file.stem + ".edit-requests.jsonl")
+        m = re.search(r"round[-_ ]?(\d+)", self.out.stem, re.I)
+        self.round = f"Round {m.group(1)}" if m else ""
+        self.audio_lock = threading.Lock()
+        self.pending_lock = threading.Lock()
+        self.reload_lock = threading.Lock()
+        self.upload_lock = threading.Lock()
+        self.audio_files = {}   # id -> Path
+        self.pending = {}       # card_id -> requested edit text; "__general" is recorded but never locks a card
+        spec, narr = self.load_spec()
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self.snap_path = CACHE_DIR / (
+            "prev-" + hashlib.sha256(str(self.items_file.resolve()).encode()).hexdigest()[:16] + ".json"
         )
-        return spec, has_intro, narr
+        prev = None
+        if self.snap_path.exists():
+            try:
+                prev = json.loads(self.snap_path.read_text())
+            except Exception:
+                prev = None
+        marked = mark_spec(spec, prev)
+        self.snap_path.write_text(json.dumps(spec))
+        self.audio_status = {cid: "pending" for cid in narr}
+        self.state = {
+            "spec": spec, "narrations": narr, "marked": marked,
+            "page": self.build(marked, narr),
+            "mtime": self.items_file.stat().st_mtime, "version": 1,
+        }
+        for cid, text in narr.items():
+            executor.submit(self.worker, cid, text)
 
-    spec, has_intro, narrations = load_spec()
-    m = re.search(r"round[-_ ]?(\d+)", args.out.stem, re.I)
-    SHEET_LABEL["round"] = f"Round {m.group(1)}" if m else ""
+    # ----- content -----
+    def source(self, spec=None):
+        spec = spec if spec is not None else self.state["spec"]
+        return str(spec.get("source") or ("" if self.cwd == Path.home() else self.cwd.name))
 
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    # Every round of one sheet reuses the same port and key, so the link never changes and a page
-    # left open after Send can load the next round by itself.
-    global TOKEN
-    session_path = session_file(args.items_file)
-    session = read_session(session_path)
-    if time.time() - session.get("created", 0) < SESSION_KEY_LIFETIME and len(session.get("token", "")) >= 16:
-        TOKEN = session["token"]
-    else:
-        session = {"created": time.time()}
-    snap_path = CACHE_DIR / (
-        "prev-" + hashlib.sha256(str(args.items_file.resolve()).encode()).hexdigest()[:16] + ".json"
-    )
-    prev_spec = None
-    if snap_path.exists():
-        try:
-            prev_spec = json.loads(snap_path.read_text())
-        except Exception:
-            prev_spec = None
-    marked = mark_spec(spec, prev_spec)
-    snap_path.write_text(json.dumps(spec))
+    def colour(self):
+        return project_colour(self.state["spec"], self.source())
 
-    audio_lock = threading.Lock()
-    audio_files = {}   # id -> Path
-    audio_status = {cid: "pending" for cid in narrations}
+    def build(self, marked, narr):
+        label = {"source": self.source(marked), "round": self.round}
+        return build_page(marked, True, narr, label, self.boot, self.token, self.base, self.hub).encode()
 
-    requests_path = args.items_file.with_name(args.items_file.stem + ".edit-requests.jsonl")
-    pending_lock = threading.Lock()
-    pending = {}       # card_id -> requested edit text; "__general" is recorded but never locks a card
+    def load_spec(self):
+        spec = json.loads(self.items_file.read_text())
+        narr = {item["id"]: narration_for(item) for item in spec["items"]}
+        narr["__summary"] = "Last card. Anything else on your mind, then send it all back."
+        return spec, narr
 
-    state = {
-        "spec": spec, "has_intro": has_intro, "narrations": narrations,
-        "marked": marked,
-        "page": build_page(marked, has_intro, narrations).encode(),
-        "mtime": args.items_file.stat().st_mtime, "version": 1,
-    }
-    reload_lock = threading.Lock()
-    upload_lock = threading.Lock()
-
-    def worker(cid, text):
+    def worker(self, cid, text):
         try:
             path = generate_audio(text)
-            with audio_lock:
-                if state["narrations"].get(cid) == text:
-                    audio_files[cid] = path
-                    audio_status[cid] = "ready"
+            with self.audio_lock:
+                if self.state["narrations"].get(cid) == text:
+                    self.audio_files[cid] = path
+                    self.audio_status[cid] = "ready"
         except Exception:
-            with audio_lock:
-                if state["narrations"].get(cid) == text:
-                    audio_status[cid] = "failed"
+            with self.audio_lock:
+                if self.state["narrations"].get(cid) == text:
+                    self.audio_status[cid] = "failed"
 
-    executor = ThreadPoolExecutor(max_workers=3)
-    for cid, text in narrations.items():
-        executor.submit(worker, cid, text)
-
-    def maybe_reload():
+    def maybe_reload(self):
         """Live reload: pick up edits to the items file while the sheet is open."""
-        with reload_lock:
+        with self.reload_lock:
             try:
-                mtime = args.items_file.stat().st_mtime
+                mtime = self.items_file.stat().st_mtime
             except OSError:
                 return
-            if mtime == state["mtime"]:
+            if mtime == self.state["mtime"]:
                 return
             try:
-                new_spec, new_has_intro, new_narr = load_spec()
+                new_spec, new_narr = self.load_spec()
             except Exception:
                 return  # mid-write or invalid JSON; retried on the next poll
-            with audio_lock:
+            with self.audio_lock:
                 for cid, text in new_narr.items():
-                    if state["narrations"].get(cid) != text:
-                        audio_status[cid] = "pending"
-                        audio_files.pop(cid, None)
-                        executor.submit(worker, cid, text)
-                for cid in list(audio_status):
+                    if self.state["narrations"].get(cid) != text:
+                        self.audio_status[cid] = "pending"
+                        self.audio_files.pop(cid, None)
+                        self.executor.submit(self.worker, cid, text)
+                for cid in list(self.audio_status):
                     if cid not in new_narr:
-                        audio_status.pop(cid, None)
-                        audio_files.pop(cid, None)
-                state["narrations"] = new_narr
-            old_items = {i["id"]: i for i in state["spec"].get("items", [])}
+                        self.audio_status.pop(cid, None)
+                        self.audio_files.pop(cid, None)
+                self.state["narrations"] = new_narr
+            old_items = {i["id"]: i for i in self.state["spec"].get("items", [])}
             changed_ids = set()
             for it in new_spec.get("items", []):
                 pi = old_items.get(it["id"])
@@ -2429,57 +2637,206 @@ def main():
                         or pi.get("body") != it.get("body")
                         or pi.get("ask", "") != it.get("ask", "")):
                     changed_ids.add(it["id"])
-            with pending_lock:
-                for cid in list(pending):
+            with self.pending_lock:
+                for cid in list(self.pending):
                     if cid in changed_ids or cid == "__general":
-                        pending.pop(cid)
-            new_marked = mark_spec(new_spec, state["spec"])
-            state["spec"] = new_spec
-            state["has_intro"] = new_has_intro
-            state["marked"] = new_marked
-            state["page"] = build_page(new_marked, new_has_intro, new_narr).encode()
-            state["mtime"] = mtime
-            state["version"] += 1
+                        self.pending.pop(cid)
+            new_marked = mark_spec(new_spec, self.state["spec"])
+            self.state.update(spec=new_spec, marked=new_marked, page=self.build(new_marked, new_narr),
+                              mtime=mtime, version=self.state["version"] + 1)
             try:
-                snap_path.write_text(json.dumps(new_spec))
+                self.snap_path.write_text(json.dumps(new_spec))
             except OSError:
                 pass
 
-    allowed_hosts = {h for h in (args.host, args.public_host, "localhost", "127.0.0.1", "[::1]", "::1") if h}
-    if args.public_host:
-        allowed_hosts.add(args.public_host.split(".")[0])   # the short Tailscale name works too
-
-    def own_attachment(p):
+    def own_attachment(self, p):
         """The absolute path if p names a file inside the attachments folder, else None."""
         if not isinstance(p, str) or not p:
             return None
         try:
             target = Path(p).resolve()
-            if target.parent == attach_dir.resolve() and target.is_file():
+            if target.parent == self.attach_dir.resolve() and target.is_file():
                 return str(target)
         except (OSError, ValueError):
             pass
         return None
 
-    def clean_answers(data):
+    def clean_answers(self, data):
         """Keep the answers file to the expected shape, with attachments limited to our own folder."""
         items = data.get("items") if isinstance(data.get("items"), dict) else {}
         out = {"items": {}, "general": str(data.get("general") or ""), "submitted": True}
-        known = {str(i["id"]) for i in state["spec"]["items"]}
+        known = {str(i["id"]) for i in self.state["spec"]["items"]}
         for cid, it in items.items():
             if not isinstance(it, dict) or str(cid) not in known:
                 continue
             entry = {"verdict": str(it.get("verdict") or "iterate"), "comment": str(it.get("comment") or "")}
-            files = [f for f in (own_attachment(x) for x in (it.get("attachments") or [])) if f]
+            files = [f for f in (self.own_attachment(x) for x in (it.get("attachments") or [])) if f]
             if files:
                 entry["attachments"] = files
             out["items"][str(cid)] = entry
-        general_files = [f for f in (own_attachment(x) for x in (data.get("general_attachments") or [])) if f]
+        general_files = [f for f in (self.own_attachment(x) for x in (data.get("general_attachments") or [])) if f]
         if general_files:
             out["general_attachments"] = general_files
         return out
 
+    # ----- HTTP -----
+    def get(self, h, path, query):
+        from urllib.parse import unquote
+        if path in ("", "/", "/index.html"):
+            h._send(200, "text/html; charset=utf-8", self.state["page"], {"Cache-Control": "no-store"})
+        elif path == "/status":
+            self.maybe_reload()
+            with self.pending_lock:
+                locked = [cid for cid in self.pending if cid != "__general"]
+            with self.audio_lock:
+                body = {"audio": dict(self.audio_status), "version": self.state["version"],
+                        "pending": locked, "boot": self.boot}
+            if self.finished:
+                body["finished"] = True
+            h._send(200, "application/json", json.dumps(body).encode())
+        elif path == "/cards":
+            spec_now = self.state["marked"]
+            body = json.dumps({
+                "version": self.state["version"],
+                "title": spec_now["title"],
+                "has_intro": True,
+                "narrations": self.state["narrations"],
+                "intro": spec_now.get("intro", ""),
+                "recap": spec_now.get("recap", ""),
+                "items": [
+                    {"id": i["id"], "heading": i["heading"], "body": i["body"], "ask": i.get("ask", ""),
+                     "heading_changed": bool(i.get("_heading_changed")),
+                     "ask_changed": bool(i.get("_ask_changed"))}
+                    for i in spec_now["items"]
+                ],
+            }).encode()
+            h._send(200, "application/json", body)
+        elif path.startswith("/attachment/"):
+            name = unquote(path[len("/attachment/"):])
+            target = self.attach_dir / name
+            if "/" in name or "\\" in name or name.startswith(".") or not target.is_file():
+                h._send(404, "text/plain", b"no such attachment")
+                return
+            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            extra = {"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"}
+            if not (ctype in INLINE_TYPES or ctype == "application/pdf" or ctype.startswith("text/plain")):
+                extra["Content-Disposition"] = "attachment"   # never render uploaded HTML or SVG in this page's origin
+            h._send(200, ctype, target.read_bytes(), extra)
+        elif path.startswith("/audio/"):
+            cid = unquote(path[len("/audio/"):])
+            with self.audio_lock:
+                apath = self.audio_files.get(cid)
+            if not apath or not apath.exists():
+                h._send(404, "text/plain", b"not ready")
+                return
+            data = apath.read_bytes()
+            size = len(data)
+            ctype = "audio/mpeg" if apath.suffix == ".mp3" else "audio/mp4"
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", (h.headers.get("Range") or "").strip())
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = min(int(m.group(2)) if m.group(2) else size - 1, size - 1)
+                else:   # suffix range: the last N bytes
+                    start = max(0, size - int(m.group(2)))
+                    end = size - 1
+                if start >= size or start > end:
+                    h._send(416, "text/plain", b"", {"Content-Range": f"bytes */{size}"})
+                    return
+                h._send(206, ctype, data[start:end + 1], {"Content-Range": f"bytes {start}-{end}/{size}",
+                                                           "Accept-Ranges": "bytes"})
+            else:
+                h._send(200, ctype, data, {"Accept-Ranges": "bytes"})
+        else:
+            h._send(404, "text/plain", b"not found")
+
+    def post(self, h, path, query):
+        from urllib.parse import parse_qs
+        q = parse_qs(query)
+        if (q.get("b") or [""])[0] != self.boot:
+            # The page belongs to an earlier round at this same link. Never let it write here.
+            h._send(409, "text/plain", b"this page is from an earlier round")
+            return
+        if path == "/upload":
+            raw = h._body(MAX_UPLOAD)
+            if not raw:
+                h._send(413, "text/plain", b"file too large or empty")
+                return
+            ctype = (h.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            with self.upload_lock:
+                self.attach_dir.mkdir(parents=True, exist_ok=True)
+                files = [p for p in self.attach_dir.iterdir() if p.is_file()]
+                if len(files) >= MAX_FILES or sum(p.stat().st_size for p in files) + len(raw) > MAX_TOTAL:
+                    h._send(507, "text/plain", b"too many attachments for one sheet")
+                    return
+                name = attachment_name((q.get("card") or ["card"])[0], (q.get("name") or [""])[0],
+                                       ctype, {p.name for p in files})
+                target = self.attach_dir / name
+                target.write_bytes(raw)
+            h._send(200, "application/json", json.dumps({"path": str(target.resolve()), "name": target.name}).encode())
+            return
+        raw = h._body(1024 * 1024)
+        try:
+            data = json.loads(raw) if raw else None
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            h._send(400, "text/plain", b"expected a JSON object")
+            return
+        if path == "/upload-remove":
+            name = data.get("name")
+            if isinstance(name, str) and name and "/" not in name and "\\" not in name and not name.startswith("."):
+                target = self.attach_dir / name
+                if target.is_file():
+                    target.unlink()
+            h._send(200, "application/json", b'{"ok": true}')
+        elif path == "/request-edit":
+            cid = str(data.get("card_id") or "__general").strip() or "__general"
+            if data.get("dismiss"):
+                with self.pending_lock:
+                    self.pending.pop(cid, None)
+                h._send(200, "application/json", b'{"ok": true}')
+                return
+            text = str(data.get("text") or "").strip()
+            shots = [f for f in (self.own_attachment(x) for x in (data.get("attachments") or [])) if f]
+            if not text and not shots:
+                h._send(400, "text/plain", b"empty request")
+                return
+            with self.pending_lock:
+                self.pending[cid] = text or "(attachments only)"
+            record = {"ts": time.time(), "card_id": cid, "text": text}
+            if shots:
+                record["attachments"] = shots
+            try:
+                with open(self.requests_path, "a") as f:
+                    f.write(json.dumps(record) + "\n")
+            except OSError:
+                h._send(500, "text/plain", b"could not record request")
+                return
+            h._send(200, "application/json", b'{"ok": true}')
+        elif path == "/submit":
+            if self.submitted:
+                h._send(409, "text/plain", b"already sent")
+                return
+            answers = self.clean_answers(data)
+            self.out.write_text(json.dumps(answers, indent=2))
+            self.submitted = True
+            h._send(200, "application/json", b'{"ok": true}')
+            if self.on_submit:
+                self.on_submit(self, answers)
+        else:
+            h._send(404, "text/plain", b"")
+
+
+def make_handler(cfg):
+    """An HTTP handler for one standalone sheet or for the hub.
+
+    cfg.route(path) returns (sheet, subpath, base) for a sheet route, or None. cfg.hub_get and cfg.hub_post
+    handle the hub's own pages and API and return False when a path is not theirs."""
+
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
         def _send(self, code, ctype, body, extra=None):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
@@ -2492,16 +2849,14 @@ def main():
 
         def _host_ok(self):
             """Refuse requests addressed to a name we do not serve (blocks DNS rebinding)."""
-            if args.host in ("0.0.0.0", "::", ""):
+            if cfg.host in ("0.0.0.0", "::", ""):
                 return True
-            host = (self.headers.get("Host") or "").strip()
-            name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-            return name in allowed_hosts
+            return _host_name(self.headers.get("Host")) in cfg.allowed_hosts
 
         def _token_ok(self, query):
             from urllib.parse import parse_qs
             supplied = (parse_qs(query).get("t") or [""])[0] or self.headers.get("X-Review-Token", "")
-            return secrets.compare_digest(supplied, TOKEN)
+            return secrets.compare_digest(supplied, cfg.token)
 
         def _body(self, limit):
             try:
@@ -2512,8 +2867,19 @@ def main():
                 return None
             return self.rfile.read(length)
 
+        def _phone(self, base):
+            # The link and QR code for opening this page on a phone, built from the address it was opened at.
+            # Nothing is offered when that address only works on this computer.
+            host = (self.headers.get("Host") or "").strip()
+            if _host_name(host).strip("[]") in ("localhost", "127.0.0.1", "::1") or cfg.host.startswith("127."):
+                body = {"url": None}
+            else:
+                link = f"{cfg.scheme}://{host}{base}/?t={cfg.token}"
+                body = {"url": link, "svg": qr_svg(link)}
+            self._send(200, "application/json", json.dumps(body).encode())
+
         def do_GET(self):
-            from urllib.parse import urlparse, unquote
+            from urllib.parse import urlparse
             route = urlparse(self.path)
             if not self._host_ok():
                 self._send(421, "text/plain", b"wrong host")
@@ -2521,204 +2887,509 @@ def main():
             if route.path == "/favicon.ico":
                 self._send(204, "text/plain", b"")
                 return
+            if cfg.public_get and cfg.public_get(self, route):
+                return
             if not self._token_ok(route.query):
-                if route.path in ("/", "/index.html"):
+                if route.path.endswith("/") or route.path == "/index.html":
                     self._send(403, "text/html; charset=utf-8", REFUSED_PAGE)
                 else:
                     self._send(403, "text/plain", b"missing or wrong token")
                 return
-            if route.path in ("/", "/index.html"):
-                self._send(200, "text/html; charset=utf-8", state["page"], {"Cache-Control": "no-store"})
-                return
-            if route.path == "/phone":
-                # The link and QR code for opening this sheet on a phone, built from the address the
-                # page was opened at. Nothing is offered when that address only works on this computer.
-                host = (self.headers.get("Host") or "").strip()
-                name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-                if name.strip("[]") in ("localhost", "127.0.0.1", "::1") or args.host.startswith("127."):
-                    body = {"url": None}
+            found = cfg.route(route.path)
+            if found:
+                sheet, sub, base = found
+                if sub == "/phone":
+                    self._phone(base)
                 else:
-                    link = f"http://{host}/?t={TOKEN}"
-                    body = {"url": link, "svg": qr_svg(link)}
-                self._send(200, "application/json", json.dumps(body).encode())
+                    sheet.get(self, sub, route.query)
                 return
-            if route.path == "/status":
-                maybe_reload()
-                with pending_lock:
-                    locked = [cid for cid in pending if cid != "__general"]
-                with audio_lock:
-                    body = json.dumps({
-                        "audio": dict(audio_status),
-                        "version": state["version"],
-                        "pending": locked,
-                        "boot": BOOT_ID,
-                    }).encode()
-                self._send(200, "application/json", body)
-                return
-            if route.path == "/cards":
-                spec_now = state["marked"]
-                body = json.dumps({
-                    "version": state["version"],
-                    "title": spec_now["title"],
-                    "has_intro": state["has_intro"],
-                    "narrations": state["narrations"],
-                    "intro": spec_now.get("intro", ""),
-                    "recap": spec_now.get("recap", ""),
-                    "items": [
-                        {"id": i["id"], "heading": i["heading"],
-                         "body": i["body"], "ask": i.get("ask", ""),
-                         "heading_changed": bool(i.get("_heading_changed")),
-                         "ask_changed": bool(i.get("_ask_changed"))}
-                        for i in spec_now["items"]
-                    ],
-                }).encode()
-                self._send(200, "application/json", body)
-                return
-            if route.path.startswith("/attachment/"):
-                name = unquote(route.path[len("/attachment/"):])
-                target = attach_dir / name
-                if "/" in name or "\\" in name or name.startswith(".") or not target.is_file():
-                    self._send(404, "text/plain", b"no such attachment")
-                    return
-                ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-                extra = {"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"}
-                if not (ctype in INLINE_TYPES or ctype == "application/pdf" or ctype.startswith("text/plain")):
-                    extra["Content-Disposition"] = "attachment"   # never render uploaded HTML or SVG in this page's origin
-                self._send(200, ctype, target.read_bytes(), extra)
-                return
-            if route.path.startswith("/audio/"):
-                cid = unquote(route.path[len("/audio/"):])
-                with audio_lock:
-                    path = audio_files.get(cid)
-                if not path or not path.exists():
-                    self._send(404, "text/plain", b"not ready")
-                    return
-                data = path.read_bytes()
-                size = len(data)
-                ctype = "audio/mpeg" if path.suffix == ".mp3" else "audio/mp4"
-                m = re.fullmatch(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
-                if m and (m.group(1) or m.group(2)):
-                    if m.group(1):
-                        start = int(m.group(1))
-                        end = min(int(m.group(2)) if m.group(2) else size - 1, size - 1)
-                    else:   # suffix range: the last N bytes
-                        start = max(0, size - int(m.group(2)))
-                        end = size - 1
-                    if start >= size or start > end:
-                        self._send(416, "text/plain", b"", {"Content-Range": f"bytes */{size}"})
-                        return
-                    self._send(206, ctype, data[start:end + 1], {
-                        "Content-Range": f"bytes {start}-{end}/{size}",
-                        "Accept-Ranges": "bytes",
-                    })
-                else:
-                    self._send(200, ctype, data, {"Accept-Ranges": "bytes"})
+            if cfg.hub_get and cfg.hub_get(self, route):
                 return
             self._send(404, "text/plain", b"not found")
 
         def do_POST(self):
-            from urllib.parse import urlparse, parse_qs
+            from urllib.parse import urlparse
             route = urlparse(self.path)
             if not self._host_ok():
                 self._send(421, "text/plain", b"wrong host")
                 return
+            if cfg.hub_admin and cfg.hub_admin(self, route):
+                return
             if not self._token_ok(route.query):
                 self._send(403, "text/plain", b"missing or wrong token")
                 return
-            if (parse_qs(route.query).get("b") or [""])[0] != BOOT_ID:
-                # The page belongs to an earlier round at this same link. Never let it write here.
-                self._send(409, "text/plain", b"this page is from an earlier round")
+            found = cfg.route(route.path)
+            if found:
+                sheet, sub, _ = found
+                sheet.post(self, sub, route.query)
                 return
-            if route.path == "/upload":
-                raw = self._body(MAX_UPLOAD)
-                if not raw:
-                    self._send(413, "text/plain", b"file too large or empty")
-                    return
-                q = parse_qs(route.query)
-                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                with upload_lock:
-                    attach_dir.mkdir(parents=True, exist_ok=True)
-                    files = [p for p in attach_dir.iterdir() if p.is_file()]
-                    if len(files) >= MAX_FILES or sum(p.stat().st_size for p in files) + len(raw) > MAX_TOTAL:
-                        self._send(507, "text/plain", b"too many attachments for one sheet")
-                        return
-                    name = attachment_name((q.get("card") or ["card"])[0], (q.get("name") or [""])[0],
-                                           ctype, {p.name for p in files})
-                    target = attach_dir / name
-                    target.write_bytes(raw)
-                body = json.dumps({"path": str(target.resolve()), "name": target.name}).encode()
-                self._send(200, "application/json", body)
+            if cfg.hub_post and cfg.hub_post(self, route):
                 return
-            raw = self._body(1024 * 1024)
-            try:
-                data = json.loads(raw) if raw else None
-            except ValueError:
-                data = None
-            if not isinstance(data, dict):
-                self._send(400, "text/plain", b"expected a JSON object")
-                return
-            if route.path == "/upload-remove":
-                name = data.get("name")
-                if isinstance(name, str) and name and "/" not in name and "\\" not in name and not name.startswith("."):
-                    target = attach_dir / name
-                    if target.is_file():
-                        target.unlink()
-                self._send(200, "application/json", b'{"ok": true}')
-                return
-            if route.path == "/request-edit":
-                cid = str(data.get("card_id") or "__general").strip() or "__general"
-                if data.get("dismiss"):
-                    with pending_lock:
-                        pending.pop(cid, None)
-                    self._send(200, "application/json", b'{"ok": true}')
-                    return
-                text = str(data.get("text") or "").strip()
-                shots = [f for f in (own_attachment(x) for x in (data.get("attachments") or [])) if f]
-                if not text and not shots:
-                    self._send(400, "text/plain", b"empty request")
-                    return
-                with pending_lock:
-                    pending[cid] = text or "(attachments only)"
-                record = {"ts": time.time(), "card_id": cid, "text": text}
-                if shots:
-                    record["attachments"] = shots
-                try:
-                    with open(requests_path, "a") as f:
-                        f.write(json.dumps(record) + "\n")
-                except OSError:
-                    self._send(500, "text/plain", b"could not record request")
-                    return
-                self._send(200, "application/json", b'{"ok": true}')
-                return
-            if route.path != "/submit":
-                self._send(404, "text/plain", b"")
-                return
-            args.out.write_text(json.dumps(clean_answers(data), indent=2))
-            self._send(200, "application/json", b'{"ok": true}')
-            threading.Timer(0.5, server.shutdown).start()
+            self._send(404, "text/plain", b"")
 
         def log_message(self, *_):
             pass
+
+    return Handler
+
+
+class _Cfg:
+    def __init__(self, **kw):
+        self.scheme = "http"
+        self.public_get = self.hub_get = self.hub_post = self.hub_admin = None
+        self.__dict__.update(kw)
+
+
+def allowed_hosts_for(host, public_host):
+    hosts = {h for h in (host, public_host, "localhost", "127.0.0.1", "[::1]", "::1") if h}
+    if public_host:
+        hosts.add(public_host.split(".")[0])   # the short Tailscale name works too
+    return hosts
+
+
+def resolve_host(args, parser):
+    if getattr(args, "phone", False):
+        found = tailscale_address()
+        if not found:
+            parser.error("--phone needs Tailscale running; none found")
+        args.host, ts_name = found
+        args.public_host = args.public_host or ts_name
+    elif getattr(args, "lan", False):
+        ip = lan_address()
+        if not ip:
+            parser.error("--lan needs a network connection; no local address found")
+        args.host = ip
+
+
+# ---------------------------------------------------------------- the hub
+# One long-running server for every thread. Sessions keep running the same command; when a hub is
+# running, the command posts its sheet to the hub and waits for the answers instead of serving it.
+
+def hub_dir():
+    d = session_dir() / "hub"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return d
+
+
+def read_hub_info():
+    """The running hub's address and keys, or None."""
+    info = read_session(hub_dir() / "hub.json")
+    if not info.get("port") or not info.get("admin"):
+        return None
+    try:
+        os.kill(int(info.get("pid", 0)), 0)
+    except (OSError, ValueError):
+        return None
+    return info
+
+
+def hub_request(info, method, path, payload=None, timeout=5):
+    import urllib.request
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(f"http://{info['host']}:{info['port']}{path}", data=data, method=method,
+                                 headers={"Content-Type": "application/json", "X-Review-Admin": info["admin"]})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+class Hub:
+    def __init__(self, token, admin, executor):
+        self.token = token
+        self.admin = admin
+        self.executor = executor
+        self.lock = threading.Lock()
+        self.path = hub_dir() / "threads.json"
+        self.threads = {}    # id -> metadata, saved to disk
+        self.sheets = {}     # id -> Sheet for the current round
+        try:
+            saved = json.loads(self.path.read_text())
+            if isinstance(saved, dict):
+                self.threads = saved
+        except Exception:
+            pass
+        for t in self.threads.values():
+            if t.get("state") == "waiting":
+                t["state"] = "interrupted"   # its session will post it again when it notices
+
+    @staticmethod
+    def thread_id(items_file):
+        return hashlib.sha256(str(Path(items_file).resolve()).encode()).hexdigest()[:10]
+
+    def save(self):
+        tmp = self.path.with_name("threads.json.tmp")
+        tmp.write_text(json.dumps(self.threads))
+        os.replace(tmp, self.path)
+
+    def post(self, items_file, out, cwd):
+        tid = self.thread_id(items_file)
+        sheet = Sheet(items_file, out, cwd, self.executor, self.token, base=f"/t/{tid}", hub=True,
+                      on_submit=self.answered)
+        spec = sheet.state["spec"]
+        with self.lock:
+            t = self.threads.setdefault(tid, {"id": tid, "created": time.time(), "history": []})
+            t.update(items_file=str(Path(items_file).resolve()), out=str(Path(out).resolve()),
+                     title=spec.get("title", ""), source=sheet.source(), colour=sheet.colour(),
+                     round=sheet.round, cards=len(spec["items"]), state="waiting", updated=time.time(),
+                     boot=sheet.boot, snoozed_until=0)
+            t["text"] = " ".join([spec.get("title", "")] + [i.get("heading", "") + " " + i.get("ask", "")
+                                                            for i in spec["items"]])[:4000]
+            self.sheets[tid] = sheet
+            self.save()
+        return tid, sheet
+
+    def answered(self, sheet, answers):
+        tid = self.thread_id(sheet.items_file)
+        with self.lock:
+            t = self.threads.get(tid)
+            if not t:
+                return
+            spec = sheet.state["spec"]
+            headings = {i["id"]: i.get("heading", "") for i in spec["items"]}
+            t["history"] = (t.get("history") or [])[-30:] + [{
+                "round": sheet.round, "title": spec.get("title", ""), "at": time.time(),
+                "answers": [{"heading": headings.get(cid, cid), "verdict": a["verdict"], "comment": a["comment"]}
+                            for cid, a in answers["items"].items()],
+                "general": answers.get("general", ""),
+            }]
+            notes = " ".join(a["comment"] for a in answers["items"].values()) + " " + answers.get("general", "")
+            t["notes"] = (t.get("notes", "") + " " + notes)[-8000:]
+            t.update(state="working", updated=time.time(), answered_boot=sheet.boot)
+            self.save()
+
+    def finish(self, items_file):
+        tid = self.thread_id(items_file)
+        with self.lock:
+            t = self.threads.get(tid)
+            if not t:
+                return False
+            t.update(state="finished", updated=time.time())
+            sheet = self.sheets.get(tid)
+            if sheet:
+                sheet.finished = True
+            self.save()
+        return True
+
+    def snooze(self, tid, until):
+        with self.lock:
+            t = self.threads.get(tid)
+            if not t:
+                return False
+            t["snoozed_until"] = float(until or 0)
+            self.save()
+        return True
+
+    def forget(self, tid):
+        with self.lock:
+            self.threads.pop(tid, None)
+            self.sheets.pop(tid, None)
+            self.save()
+
+    def listing(self):
+        with self.lock:
+            out = []
+            for t in self.threads.values():
+                row = {k: t.get(k) for k in ("id", "title", "source", "colour", "round", "cards", "state",
+                                             "updated", "snoozed_until", "text")}
+                row["text"] = (t.get("text") or "") + " " + (t.get("notes") or "")
+                row["live"] = t["id"] in self.sheets
+                row["history"] = t.get("history", [])[-5:]
+                out.append(row)
+        out.sort(key=lambda r: -(r.get("updated") or 0))
+        return out
+
+
+def run_hub(args, parser):
+    resolve_host(args, parser)
+    info_old = read_hub_info()
+    if info_old:
+        parser.error(f"a hub is already running at {info_old.get('url')}")
+    saved = read_session(hub_dir() / "keys.json")
+    token = saved.get("token") if len(saved.get("token", "")) >= 16 else secrets.token_urlsafe(18)
+    admin = saved.get("admin") if len(saved.get("admin", "")) >= 16 else secrets.token_urlsafe(24)
+    write_session(hub_dir() / "keys.json", {"token": token, "admin": admin})
+    executor = ThreadPoolExecutor(max_workers=3)
+    hub = Hub(token, admin, executor)
+    cfg = _Cfg(host=args.host, token=token, allowed_hosts=allowed_hosts_for(args.host, args.public_host))
+
+    def route(path):
+        m = re.match(r"^/t/([0-9a-f]{10})(/.*)?$", path)
+        if not m:
+            return None
+        sheet = hub.sheets.get(m.group(1))
+        if not sheet:
+            return None
+        return sheet, m.group(2) or "/", f"/t/{m.group(1)}"
+
+    def public_get(h, route_):
+        if route_.path == "/" and not h._token_ok(route_.query):
+            h._send(200, "text/html; charset=utf-8", HUB_BOOT_PAGE, {"Cache-Control": "no-store"})
+            return True
+        if route_.path == "/manifest.webmanifest":
+            h._send(200, "application/manifest+json", HUB_MANIFEST)
+            return True
+        if route_.path == "/icon.svg":
+            h._send(200, "image/svg+xml", HUB_ICON, {"Cache-Control": "max-age=86400"})
+            return True
+        return False
+
+    def hub_get(h, route_):
+        if route_.path in ("/", "/index.html"):
+            h._send(200, "text/html; charset=utf-8", HUB_PAGE.replace("__TOKEN__", json.dumps(token)).encode(),
+                    {"Cache-Control": "no-store"})
+            return True
+        if route_.path == "/api/threads":
+            h._send(200, "application/json", json.dumps({"threads": hub.listing(), "now": time.time()}).encode(),
+                    {"Cache-Control": "no-store"})
+            return True
+        if route_.path == "/phone":
+            h._phone("")
+            return True
+        m = re.match(r"^/t/([0-9a-f]{10})(/.*)?$", route_.path)
+        if m and m.group(1) in hub.threads:
+            # A thread whose sheet is not loaded (the hub restarted, or the review finished long ago).
+            t = hub.threads[m.group(1)]
+            if (m.group(2) or "/") == "/status":
+                body = {"boot": "none", "finished": t.get("state") == "finished"}
+                h._send(200, "application/json", json.dumps(body).encode())
+            else:
+                h._send(200, "text/html; charset=utf-8", THREAD_GONE_PAGE.replace("__TOKEN__", token).encode())
+            return True
+        return False
+
+    def hub_post(h, route_):
+        raw = h._body(64 * 1024)
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            data = {}
+        if route_.path == "/api/snooze":
+            ok = hub.snooze(str(data.get("id", "")), data.get("until", 0))
+            h._send(200 if ok else 404, "application/json", json.dumps({"ok": ok}).encode())
+            return True
+        if route_.path == "/api/forget":
+            hub.forget(str(data.get("id", "")))
+            h._send(200, "application/json", b'{"ok": true}')
+            return True
+        return False
+
+    def hub_admin(h, route_):
+        """Sessions on this computer post sheets here. Needs the admin key, which only this user can read."""
+        if not route_.path.startswith("/api/admin/"):
+            return False
+        if not secrets.compare_digest(h.headers.get("X-Review-Admin", ""), admin):
+            h._send(403, "text/plain", b"admin key needed")
+            return True
+        raw = h._body(64 * 1024)
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            data = {}
+        try:
+            if route_.path == "/api/admin/ping":
+                h._send(200, "application/json", b'{"ok": true}')
+            elif route_.path == "/api/admin/post":
+                tid, sheet = hub.post(data["items_file"], data["out"], data.get("cwd") or str(Path.home()))
+                body = {"id": tid, "url": f"{base_url}/t/{tid}/?t={token}", "boot": sheet.boot,
+                        "requests": str(sheet.requests_path), "attachments": str(sheet.attach_dir)}
+                h._send(200, "application/json", json.dumps(body).encode())
+            elif route_.path == "/api/admin/thread":
+                tid = str(data.get("id", ""))
+                t = hub.threads.get(tid)
+                sheet = hub.sheets.get(tid)
+                body = {"exists": bool(t), "boot": sheet.boot if sheet else None,
+                        "submitted": bool(sheet and sheet.submitted and sheet.boot == data.get("boot"))}
+                h._send(200, "application/json", json.dumps(body).encode())
+            elif route_.path == "/api/admin/finish":
+                ok = hub.finish(data["items_file"])
+                h._send(200, "application/json", json.dumps({"ok": ok}).encode())
+            else:
+                h._send(404, "text/plain", b"")
+        except Exception as e:   # a bad items file must not take the hub down
+            h._send(400, "application/json", json.dumps({"error": str(e)[:300]}).encode())
+        return True
+
+    cfg.route, cfg.public_get, cfg.hub_get, cfg.hub_post, cfg.hub_admin = route, public_get, hub_get, hub_post, hub_admin
+    server = ThreadingHTTPServer((args.host, args.port or 0), make_handler(cfg))
+    server.daemon_threads = True
+    port = server.server_address[1]
+    base_url = f"http://{args.public_host or args.host}:{port}"
+    url = f"{base_url}/?t={token}"
+    write_session(hub_dir() / "hub.json", {"host": args.host, "port": port, "admin": admin, "token": token,
+                                           "pid": os.getpid(), "url": url, "base": base_url})
+    print(f"Review Sheet hub at {url}", flush=True)
+    if args.open:
+        open_in_browser(url)
+    try:
+        server.serve_forever()
+    finally:
+        try:
+            (hub_dir() / "hub.json").unlink()
+        except OSError:
+            pass
+
+
+def post_to_hub(info, args):
+    """Client mode: hand this sheet to the running hub and wait for the answers, like a standalone server would."""
+    payload = {"items_file": str(args.items_file.resolve()), "out": str(args.out.resolve()), "cwd": str(Path.cwd())}
+    res = hub_request(info, "POST", "/api/admin/post", payload, timeout=30)
+    if "error" in res:
+        raise RuntimeError(res["error"])
+    print(f"Review cards at {res['url']}", flush=True)
+    print(f"Edit requests land in {res['requests']}", flush=True)
+    print(f"Attachments land in {res['attachments']}", flush=True)
+    if args.open:
+        open_in_browser(res["url"])
+    tid, boot, misses = res["id"], res["boot"], 0
+    while True:
+        time.sleep(1.5)
+        try:
+            st = hub_request(info, "POST", "/api/admin/thread", {"id": tid, "boot": boot})
+            misses = 0
+        except Exception:
+            misses += 1
+            if misses % 20 == 1:
+                print("Lost the connection to the hub; waiting for it to come back.", flush=True)
+            new = read_hub_info()
+            if new:
+                info = new
+            continue
+        if st.get("submitted"):
+            break
+        if st.get("boot") != boot:
+            if args.out.exists() and args.out.stat().st_mtime > time.time() - 5:
+                break
+            # The hub restarted, or the sheet was replaced; post it again so the user still sees it.
+            res = hub_request(info, "POST", "/api/admin/post", payload, timeout=30)
+            boot = res["boot"]
+    print(f"Comments written to {args.out}", flush=True)
+
+
+def install_hub(args):
+    """Start the hub now and at every login (macOS launch agent)."""
+    if sys.platform != "darwin":
+        print("Automatic start is only set up on macOS. Run serve_review_cards.py --hub yourself instead.")
+        return
+    label = "co.review-sheet.hub"
+    plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+    argv = [sys.executable, str(Path(__file__).resolve()), "--hub"]
+    if args.lan:
+        argv.append("--lan")
+    if args.phone:
+        argv.append("--phone")
+    log = Path.home() / "Library" / "Logs" / "review-sheet-hub.log"
+    import plistlib
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    with open(plist, "wb") as f:
+        plistlib.dump({"Label": label, "ProgramArguments": argv, "RunAtLoad": True,
+                       "KeepAlive": {"SuccessfulExit": False}, "StandardOutPath": str(log),
+                       "StandardErrorPath": str(log), "EnvironmentVariables": {"PATH": os.environ.get("PATH", "")}}, f)
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], check=False)
+    for _ in range(40):
+        info = read_hub_info()
+        if info:
+            print(f"The hub is running and starts at every login. Open it at {info['url']}")
+            return
+        time.sleep(0.25)
+    print(f"The hub did not start; see {log}")
+
+
+def uninstall_hub():
+    label = "co.review-sheet.hub"
+    plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], capture_output=True)
+    if plist.exists():
+        plist.unlink()
+    print("The hub is stopped and no longer starts at login.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("items_file", type=Path, nargs="?")
+    parser.add_argument("--out", type=Path, help="where the answers are written when the user presses Send")
+    parser.add_argument("--finish", action="store_true",
+                        help="tell a page left open on this sheet that there are no more rounds, then exit")
+    parser.add_argument("--port", type=int, default=0, help="0 = pick a free port")
+    parser.add_argument("--open", action="store_true", help="open the browser")
+    parser.add_argument("--host", default="127.0.0.1", help="address to listen on, e.g. the Tailscale IP so a phone can open the sheet")
+    parser.add_argument("--public-host", default=None, help="hostname to print in the URL, e.g. the Tailscale machine name")
+    parser.add_argument("--lan", action="store_true",
+                        help="listen on this computer's home network address so a phone on the same Wi-Fi can open the sheet")
+    parser.add_argument("--phone", action="store_true",
+                        help="listen on this Mac's Tailscale address and print its Tailscale name, so one link works on the Mac and the phone")
+    parser.add_argument("--hub", action="store_true", help="run the hub: one link for every thread")
+    parser.add_argument("--install-hub", action="store_true", help="start the hub now and at every login (macOS)")
+    parser.add_argument("--uninstall-hub", action="store_true", help="stop the hub and remove it from login")
+    parser.add_argument("--standalone", action="store_true", help="serve this sheet on its own even when a hub is running")
+    args = parser.parse_args()
+    if args.install_hub:
+        install_hub(args)
+        return
+    if args.uninstall_hub:
+        uninstall_hub()
+        return
+    if args.hub:
+        run_hub(args, parser)
+        return
+    if not args.items_file:
+        parser.error("an items file is needed")
+    info = None if args.standalone else read_hub_info()
+    if args.finish:
+        if info:
+            ok = hub_request(info, "POST", "/api/admin/finish", {"items_file": str(args.items_file.resolve())}).get("ok")
+            print("Told the open page the review is finished." if ok else "No open review at this link; nothing to tell.", flush=True)
+            return
+        serve_finished(args)
+        return
+    if not args.out:
+        parser.error("--out is required")
+    if info:
+        try:
+            post_to_hub(info, args)
+            return
+        except Exception as e:
+            print(f"The hub did not take the sheet ({e}); serving it on its own instead.", flush=True)
+    resolve_host(args, parser)
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    # Every round of one sheet reuses the same port and key, so the link never changes and a page
+    # left open after Send can load the next round by itself.
+    global TOKEN
+    session_path = session_file(args.items_file)
+    session = read_session(session_path)
+    if time.time() - session.get("created", 0) < SESSION_KEY_LIFETIME and len(session.get("token", "")) >= 16:
+        TOKEN = session["token"]
+    else:
+        session = {"created": time.time()}
+
+    executor = ThreadPoolExecutor(max_workers=3)
+    done = threading.Event()
+    sheet = Sheet(args.items_file, args.out, Path.cwd(), executor, TOKEN,
+                  on_submit=lambda s, a: done.set())
+    cfg = _Cfg(host=args.host, token=TOKEN, allowed_hosts=allowed_hosts_for(args.host, args.public_host),
+               route=lambda path: (sheet, path, ""))
 
     server = None
     saved_port = session.get("port") if session.get("host") == args.host else None
     if args.port == 0 and isinstance(saved_port, int):
         for _ in range(20):   # the previous round's server may still be closing
             try:
-                server = ThreadingHTTPServer((args.host, saved_port), Handler)
+                server = ThreadingHTTPServer((args.host, saved_port), make_handler(cfg))
                 break
             except OSError:
                 time.sleep(0.25)
     if server is None:
-        server = ThreadingHTTPServer((args.host, args.port), Handler)
+        server = ThreadingHTTPServer((args.host, args.port), make_handler(cfg))
     write_session(session_path, {"token": TOKEN, "port": server.server_address[1], "host": args.host,
                                  "created": session.get("created", time.time())})
     url = f"http://{args.public_host or args.host}:{server.server_address[1]}/?t={TOKEN}"
     print(f"Review cards at {url}", flush=True)
-    print(f"Edit requests land in {requests_path}", flush=True)
-    print(f"Attachments land in {attach_dir}", flush=True)
+    print(f"Edit requests land in {sheet.requests_path}", flush=True)
+    print(f"Attachments land in {sheet.attach_dir}", flush=True)
     if args.open:
         open_in_browser(url)
+    threading.Thread(target=lambda: (done.wait(), time.sleep(0.5), server.shutdown()), daemon=True).start()
     server.serve_forever()
     executor.shutdown(wait=False)
     print(f"Comments written to {args.out}", flush=True)

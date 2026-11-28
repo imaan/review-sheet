@@ -52,7 +52,7 @@ def main():
     items = work / "items.json"
     items.write_text((ROOT / "examples" / "commute-film.json").read_text())
     out = work / "round1.json"
-    env = dict(os.environ, REVIEW_SHEET_TTS="browser")
+    env = dict(os.environ, REVIEW_SHEET_TTS="browser", HOME=str(work))   # never reach a real hub
     def start(out_file):
         p = subprocess.Popen(
             [sys.executable, str(ROOT / "serve_review_cards.py"), str(items), "--out", str(out_file)],
