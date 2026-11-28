@@ -30,6 +30,30 @@ def get(url, data=None, ctype="application/json"):
         return e.code, e.read()
 
 
+COLOUR_CHECK = """
+import subprocess, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import serve_review_cards as s
+repo = Path(tempfile.mkdtemp()) / "core-context"
+repo.mkdir()
+git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
+subprocess.run(git[:-2] + ["init", "-q", str(repo)], check=True)
+subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+subprocess.run(git + ["worktree", "add", "-q", str(repo.parent / "link-inbox-processing")], check=True)
+assert s.project_name(repo.parent / "link-inbox-processing") == "link-inbox-processing", "worktree not named after its folder"
+assert s.project_name(repo) == "core-context"
+hub = s.Hub("t", "a", None)
+names = ["review-sheet", "core-context", "link-inbox-processing", "karakeep", "a", "b", "c", "d"]
+colours = []
+for i, n in enumerate(names):
+    colours.append(hub.colour_for(n))
+    hub.threads[str(i)] = {"source": n}
+assert len(set(colours)) == len(names), "two threads share a colour"
+assert hub.colour_for("review-sheet") == colours[0], "a thread's colour changed"
+"""
+
+
 def main():
     work = Path(tempfile.mkdtemp(prefix="review-hub-test-"))
     env = dict(os.environ, HOME=str(work), REVIEW_SHEET_TTS="browser")
@@ -123,6 +147,9 @@ def main():
         assert re.search(r"(http://\S+?)/\?t=", hub2.stdout.readline()).group(1) == base, "hub moved to a new port"
         threads = json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"]
         assert threads[0]["history"], "history lost across a restart"
+        # Thread names come from the worktree folder, and no two threads share a colour.
+        check = subprocess.run([sys.executable, "-c", COLOUR_CHECK, str(ROOT)], capture_output=True, text=True, env=env, cwd=work)
+        assert check.returncode == 0, "naming or colour check failed: " + check.stderr[-600:]
         print(f"ok  (files in {work})")
     finally:
         for p in procs:

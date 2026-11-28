@@ -2266,19 +2266,18 @@ _PROJECT_NAMES = {}
 
 
 def project_name(cwd):
-    """A readable name for the project a session runs in: its git repository's folder, so worktrees and
-    branch folders share the repository's name. Outside git, the folder's own name."""
+    """A readable name for the work a session does: the folder of its git worktree, so two worktrees of one
+    repository (two pieces of work) get different names. Outside git, the folder's own name."""
     cwd = Path(cwd)
     if cwd == Path.home():
         return ""
     if cwd not in _PROJECT_NAMES:
         name = cwd.name
         try:
-            out = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            out = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
                                  capture_output=True, text=True, timeout=5)
-            common = Path(out.stdout.strip())
-            if out.returncode == 0 and common.name == ".git":
-                name = common.parent.name
+            if out.returncode == 0 and out.stdout.strip():
+                name = Path(out.stdout.strip()).name
         except Exception:
             pass
         _PROJECT_NAMES[cwd] = name
@@ -2711,7 +2710,8 @@ def build_page(spec, has_intro, narr=None, label=None, boot=None, token=None, ba
         if label["round"]:
             parts.append(html.escape(label["round"]))
         recap = "".join(x for x in (spec.get("recap", ""), spec.get("intro", "")) if x)
-        cards_html.append(f'<style>:root {{ --project: {project_colour(spec, label["source"])}; }}</style>')
+        colour = label.get("colour") or project_colour(spec, label["source"])
+        cards_html.append(f'<style>:root {{ --project: {colour}; }}</style>')
         cards_html.append(INTRO_CARD_TEMPLATE.format(
             eyebrow=" &middot; ".join(parts),
             title=html.escape(spec["title"]),
@@ -2841,7 +2841,8 @@ class Sheet:
     A standalone server holds one Sheet at "/". The hub holds one per thread at "/t/<id>"."""
 
     def __init__(self, items_file, out, cwd, executor, token, base="", hub=False, on_submit=None, on_note=None,
-                 session_alive=None):
+                 session_alive=None, colour_for=None):
+        self.colour_for = colour_for
         self.items_file = Path(items_file)
         self.out = Path(out)
         self.cwd = Path(cwd)
@@ -2894,11 +2895,14 @@ class Sheet:
         spec = spec if spec is not None else self.state["spec"]
         return str(spec.get("source") or project_name(self.cwd))
 
-    def colour(self):
-        return project_colour(self.state["spec"], self.source())
+    def colour(self, spec=None):
+        spec = spec if spec is not None else self.state["spec"]
+        if self.colour_for and not re.fullmatch(r"#[0-9a-fA-F]{6}", str(spec.get("color") or "")):
+            return self.colour_for(self.source(spec))
+        return project_colour(spec, self.source(spec))
 
     def build(self, marked, narr):
-        label = {"source": self.source(marked), "round": self.round}
+        label = {"source": self.source(marked), "round": self.round, "colour": self.colour(marked)}
         return build_page(marked, True, narr, label, self.boot, self.token, self.base, self.hub).encode()
 
     def load_spec(self):
@@ -3452,6 +3456,7 @@ class Hub:
         self.admin = admin
         self.executor = executor
         self.lock = threading.Lock()
+        self.colour_lock = threading.Lock()
         self.path = hub_dir() / "threads.json"
         self.threads = {}    # id -> metadata, saved to disk
         self.sheets = {}     # id -> Sheet for the current round
@@ -3497,6 +3502,25 @@ class Hub:
                     write_session(self.push_path, {"subs": self.subs})
         threading.Thread(target=run, daemon=True).start()
 
+    # Twelve hues far enough apart to tell at a glance. Each thread name keeps its colour for good, and a
+    # new name never takes a colour another thread in the inbox already has, while one is free.
+    HUES = [0, 30, 50, 90, 140, 170, 195, 215, 240, 270, 300, 330]
+
+    def colour_for(self, name):
+        import colorsys
+        with self.colour_lock:
+            path = hub_dir() / "colours.json"
+            saved = read_session(path)
+            if name not in saved:
+                taken = {saved.get(t.get("source")) for t in list(self.threads.values()) if t.get("source") != name}
+                start = int(hashlib.sha256(name.encode()).hexdigest()[:4], 16) % len(self.HUES)
+                order = [(start + i) % len(self.HUES) for i in range(len(self.HUES))]
+                saved[name] = next((i for i in order if i not in taken), start)
+                write_session(path, saved)
+            hue = self.HUES[int(saved[name]) % len(self.HUES)] / 360
+        r, g, b = colorsys.hls_to_rgb(hue, 0.36, 0.5)
+        return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
+
     @staticmethod
     def thread_id(items_file):
         return hashlib.sha256(str(Path(items_file).resolve()).encode()).hexdigest()[:10]
@@ -3509,7 +3533,8 @@ class Hub:
     def post(self, items_file, out, cwd, session=0):
         tid = self.thread_id(items_file)
         sheet = Sheet(items_file, out, cwd, self.executor, self.token, base=f"/t/{tid}", hub=True,
-                      on_submit=self.answered, on_note=self.noted, session_alive=lambda: self.session_alive(tid))
+                      on_submit=self.answered, on_note=self.noted, session_alive=lambda: self.session_alive(tid),
+                      colour_for=self.colour_for)
         spec = sheet.state["spec"]
         with self.lock:
             prior = self.threads.get(tid) or {}
