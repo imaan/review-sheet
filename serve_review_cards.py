@@ -616,6 +616,7 @@ header .nav button {
   cursor: pointer;
 }
 header .nav button:hover { color: var(--fg); }
+.hubback[hidden] { display: none; }
 .hubback { color: var(--muted); text-decoration: none; font-size: 14px; white-space: nowrap; min-height: 44px; display: inline-flex; align-items: center; padding-right: 6px; }
 main {
   flex: 1; min-height: 0; width: 100%; max-width: 860px;
@@ -1923,7 +1924,7 @@ document.getElementById('main').addEventListener('input', function (e) {
   ta.style.height = Math.min(ta.scrollHeight + 2, window.innerHeight * 0.5) + 'px';
 });
 
-if (HUB) { var hb = document.getElementById('hubback'); hb.href = '/?t=' + encodeURIComponent(TOKEN); hb.hidden = false; }
+if (HUB && window.top === window) { var hb = document.getElementById('hubback'); hb.href = '/?t=' + encodeURIComponent(TOKEN); hb.hidden = false; }
 
 /* Keyboard shortcuts: hidden by default so a first-time reader sees only the card. */
 function toggleKeys(force) {
@@ -2245,6 +2246,21 @@ h1 { font-size: 28px; line-height: 1.1; letter-spacing: -.01em; margin: 0; }
 .menu button { text-align: left; background: none; border: 0; border-radius: 6px; padding: 9px 10px; font-size: 14px; color: var(--ink); }
 .menu button:hover { background: var(--bg); }
 .empty { color: var(--muted); background: var(--surface); border: 1px dashed var(--line); border-radius: 14px; padding: 22px; text-align: center; }
+/* Computers: open threads sit side by side next to a narrow inbox. Phones open one thread at a time. */
+#panes { display: none; }
+@media (min-width: 1100px) and (hover: hover) {
+  body.has-panes { height: 100vh; overflow: hidden; display: flex; }
+  body.has-panes .wrap { flex: 0 0 340px; max-width: 340px; margin: 0; height: 100vh; overflow-y: auto; border-right: 1px solid var(--line); }
+  body.has-panes h1 { font-size: 22px; }
+  body.has-panes #panes { display: flex; flex: 1; min-width: 0; gap: 10px; padding: 10px; }
+  .pane { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--line); border-top: 5px solid var(--c); border-radius: 12px; overflow: hidden; }
+  .pane .ph { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+  .pane .ph b { color: var(--ink); font-weight: 600; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pane .ph button { border: 0; background: none; color: var(--muted); width: 32px; height: 32px; border-radius: 8px; font-size: 18px; line-height: 1; }
+  .pane .ph button:hover { background: var(--bg); color: var(--ink); }
+  .pane iframe { flex: 1; width: 100%; border: 0; background: var(--bg); }
+  .row.shown { box-shadow: 0 0 0 2px var(--c); }
+}
 </style>
 </head>
 <body>
@@ -2258,6 +2274,7 @@ h1 { font-size: 28px; line-height: 1.1; letter-spacing: -.01em; margin: 0; }
   <div class="tools" id="projects" aria-label="Filter by project"></div>
   <div id="list"></div>
 </div>
+<div id="panes" aria-label="Open threads"></div>
 <script>
 'use strict';
 var TOKEN = __TOKEN__;
@@ -2325,6 +2342,10 @@ function render() {
   if (snoozed.length) html += '<div class="group"><h2>Snoozed</h2>' + snoozed.map(row).join('') + '</div>';
   if (finished.length) html += '<div class="group"><h2>Finished</h2>' + finished.map(row).join('') + '</div>';
   document.getElementById('list').innerHTML = html;
+  Array.prototype.forEach.call(document.querySelectorAll('.row'), function (r) {
+    var a = r.querySelector('a.open'); if (a && panes.indexOf(a.getAttribute('href').split('/')[2]) >= 0) r.classList.add('shown');
+  });
+  drawPanes();
 }
 function snooze(id, until) {
   fetch(q('/api/snooze'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id, until: until }) })
@@ -2355,6 +2376,42 @@ document.addEventListener('click', function (e) {
     b.parentNode.style.position = 'relative'; b.parentNode.appendChild(m); openMenu = m;
   }
 });
+/* Side-by-side threads on a computer. How many fit depends on the window width. */
+var panes = [];
+try { panes = JSON.parse(localStorage.getItem('rs-hub-panes') || '[]'); } catch (e) {}
+function wide() { return matchMedia('(min-width: 1100px) and (hover: hover)').matches; }
+function maxPanes() { return Math.max(1, Math.min(4, Math.floor((innerWidth - 350) / 380))); }
+function savePanes() { try { localStorage.setItem('rs-hub-panes', JSON.stringify(panes)); } catch (e) {} }
+function drawPanes() {
+  var box = document.getElementById('panes');
+  panes = panes.filter(function (id) { return threads.length === 0 || threads.some(function (t) { return t.id === id; }); }).slice(-maxPanes());
+  document.body.classList.toggle('has-panes', wide() && panes.length > 0);
+  Array.prototype.forEach.call(box.children, function (el) { if (panes.indexOf(el.dataset.id) < 0) el.remove(); });
+  panes.forEach(function (id) {
+    var t = threads.filter(function (x) { return x.id === id; })[0] || { id: id, title: '', source: '', colour: '#888' };
+    var el = box.querySelector('.pane[data-id="' + id + '"]');
+    if (!el) {
+      el = document.createElement('section'); el.className = 'pane'; el.dataset.id = id;
+      el.innerHTML = '<div class="ph"><span class="src"></span><b></b><button type="button" class="close" aria-label="Close">&#215;</button></div><iframe title="Thread"></iframe>';
+      el.querySelector('iframe').src = q('/t/' + id + '/');
+      el.querySelector('.close').addEventListener('click', function () { panes = panes.filter(function (x) { return x !== id; }); savePanes(); drawPanes(); render(); });
+      box.appendChild(el);
+    }
+    el.style.setProperty('--c', t.colour);
+    el.querySelector('.src').textContent = t.source || '';
+    el.querySelector('b').textContent = t.title;
+  });
+  savePanes();
+}
+document.getElementById('list').addEventListener('click', function (e) {
+  var a = e.target.closest('a.open');
+  if (!a || !wide()) return;
+  e.preventDefault();
+  var id = a.getAttribute('href').split('/')[2];
+  if (panes.indexOf(id) < 0) panes.push(id);
+  drawPanes(); render();
+});
+addEventListener('resize', drawPanes);
 document.getElementById('q').addEventListener('input', render);
 document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') load(); });
 load();

@@ -68,6 +68,7 @@ header .nav button {
   cursor: pointer;
 }
 header .nav button:hover { color: var(--fg); }
+.hubback[hidden] { display: none; }
 .hubback { color: var(--muted); text-decoration: none; font-size: 14px; white-space: nowrap; min-height: 44px; display: inline-flex; align-items: center; padding-right: 6px; }
 main {
   flex: 1; min-height: 0; width: 100%; max-width: 860px;
@@ -1624,7 +1625,7 @@ document.getElementById('main').addEventListener('input', function (e) {
   ta.style.height = Math.min(ta.scrollHeight + 2, window.innerHeight * 0.5) + 'px';
 });
 
-if (HUB) { var hb = document.getElementById('hubback'); hb.href = '/?t=' + encodeURIComponent(TOKEN); hb.hidden = false; }
+if (HUB && window.top === window) { var hb = document.getElementById('hubback'); hb.href = '/?t=' + encodeURIComponent(TOKEN); hb.hidden = false; }
 
 /* Keyboard shortcuts: hidden by default so a first-time reader sees only the card. */
 function toggleKeys(force) {
