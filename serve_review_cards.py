@@ -1890,10 +1890,21 @@ function addSentAnswers() {
   });
   done.appendChild(btn); done.appendChild(list);
   if (window.onReviewSent) return;   /* the web demo has no session to talk to */
+  done.appendChild(noteForm('Anything to add while Claude works?', 'Send to Claude', null));
+}
+
+/* A box for telling Claude more about this thread at any time. */
+var lastStatus = {};
+function noteForm(label, button, after) {
   var form = document.createElement('form'); form.className = 'sentnote';
-  form.innerHTML = '<label for="sentnote-text">Anything to add while Claude works?</label>' +
-    '<textarea id="sentnote-text" placeholder="Extra context, a correction, something you forgot"></textarea>' +
-    '<div class="row"><span class="status" role="status"></span><button type="submit">Send to Claude</button></div>';
+  if (lastStatus.session_closed) {
+    form.innerHTML = '<p class="status">The session that sent this has closed, so nothing can reach it. Start it again from the terminal to continue.</p>';
+    return form;
+  }
+  form.innerHTML = '<label for="sentnote-text"></label><textarea id="sentnote-text" placeholder="Extra context, a correction, something you forgot"></textarea>' +
+    '<div class="row"><span class="status" role="status"></span><button type="submit"></button></div>';
+  form.querySelector('label').textContent = label;
+  form.querySelector('button').textContent = button;
   form.addEventListener('submit', function (e) {
     e.preventDefault();
     var ta = form.querySelector('textarea'), st = form.querySelector('.status'), text = ta.value.trim();
@@ -1902,9 +1913,10 @@ function addSentAnswers() {
       body: JSON.stringify({ card_id: '__note', text: text }) }).then(function (r) {
       if (!r.ok) throw new Error();
       ta.value = ''; st.textContent = 'Sent. Claude has it now.';
+      if (after) after();
     }).catch(function () { st.textContent = 'Could not send. The session may have stopped.'; });
   });
-  done.appendChild(form);
+  return form;
 }
 
 /* This round was already sent, from another tab or device. Lock it and wait for the next round. */
@@ -1939,7 +1951,8 @@ function waitForNextRound() {
     if (!r.ok) throw new Error('not yet');
     return r.json();
   }).then(function (st) {
-    if (st.finished) { showFinished(); return; }
+    lastStatus = st;
+    if (st.finished) { if (!finished) showFinished(); return; }
     if (st.boot && st.boot !== BOOT_ID) { openNextRound(); return; }
     throw new Error('same round');
   }).catch(function () {
@@ -1984,6 +1997,10 @@ function showFinished() {
   document.getElementById('main').innerHTML =
     '<div class="done"><div class="tick rest" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>' +
     '<h2>That’s everything</h2><p class="next">Claude has finished this review. You can close this page.</p></div>';
+  /* Not done after all? A note reopens the thread and goes straight to the session. */
+  document.querySelector('.done').appendChild(noteForm('Not done? Continue this thread', 'Continue', function () {
+    finished = false; showSentElsewhere();
+  }));
   var pb = document.getElementById('pbar'); if (pb) pb.querySelector('b').style.width = '100%';
   var nav = document.querySelector('header .nav'); if (nav) nav.style.visibility = 'hidden';
   document.getElementById('progress').textContent = 'Finished';
@@ -2601,6 +2618,11 @@ THREAD_GONE_PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport con
 <p><a href="/" id="back" style="color:#6a6c72;text-decoration:none">&#8249; All threads</a></p>
 <h1 id="h" style="font-size:24px;line-height:1.2;margin:8px 0 6px"></h1>
 <p id="s" style="color:#6a6c72;margin:0 0 22px"></p>
+<form id="cont" style="margin:0 0 22px;display:none">
+<label for="cont-t" style="display:block;margin-bottom:6px">Not done? Continue this thread</label>
+<textarea id="cont-t" style="width:100%;min-height:96px;font:inherit;font-size:16px;padding:10px 12px;border:1px solid #e3e1dc;border-radius:10px"></textarea>
+<div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px"><span id="cont-s" style="color:#6a6c72;font-size:14px"></span>
+<button style="font:inherit;min-height:44px;padding:0 18px;border:0;border-radius:8px;background:#2d5be3;color:#fff">Continue</button></div></form>
 <div id="hist"></div>
 <script>
 var TOKEN = "__TOKEN__", id = location.pathname.split('/')[2];
@@ -2613,7 +2635,10 @@ function load() {
     if (!t) { document.getElementById('h').textContent = 'This thread is gone'; return; }
     if (t.live) { location.reload(); return; }
     document.getElementById('h').textContent = t.title;
-    document.getElementById('s').textContent = t.state === 'finished' ? 'This review is finished. Here is what you answered.'
+    var cont = document.getElementById('cont');
+    cont.style.display = t.session_closed ? 'none' : 'block';
+    if (t.session_closed) document.getElementById('cont-s').textContent = '';
+    document.getElementById('s').textContent = t.session_closed ? 'The session that sent this has closed. Here is what you answered.' : t.state === 'finished' ? 'This review is finished. Here is what you answered.'
       : 'Waiting for its session to send it again. This page opens it when it arrives.';
     document.getElementById('hist').innerHTML = (t.history || []).slice().reverse().map(function (h) {
       return '<section style="background:#fff;border:1px solid #e3e1dc;border-radius:14px;padding:14px 16px;margin-bottom:12px;border-top:5px solid ' + esc(t.colour) + '">' +
@@ -2623,6 +2648,14 @@ function load() {
     }).join('');
   }).catch(function () { document.getElementById('s').textContent = "Can't reach the Mac right now."; });
 }
+document.getElementById('cont').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var ta = document.getElementById('cont-t'), text = ta.value.trim(); if (!text) return;
+  fetch('/api/continue?t=' + encodeURIComponent(TOKEN), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: id, text: text }) }).then(function (r) { if (!r.ok) throw 0;
+    ta.value = ''; document.getElementById('cont-s').textContent = 'Sent. Claude has it now.'; })
+    .catch(function () { document.getElementById('cont-s').textContent = 'Could not send.'; });
+});
 load(); setInterval(load, 3000);
 </script>
 """
@@ -2768,7 +2801,8 @@ class Sheet:
 
     A standalone server holds one Sheet at "/". The hub holds one per thread at "/t/<id>"."""
 
-    def __init__(self, items_file, out, cwd, executor, token, base="", hub=False, on_submit=None):
+    def __init__(self, items_file, out, cwd, executor, token, base="", hub=False, on_submit=None, on_note=None,
+                 session_alive=None):
         self.items_file = Path(items_file)
         self.out = Path(out)
         self.cwd = Path(cwd)
@@ -2777,6 +2811,8 @@ class Sheet:
         self.base = base
         self.hub = hub
         self.on_submit = on_submit
+        self.on_note = on_note
+        self.session_alive = session_alive
         self.boot = secrets.token_hex(6)
         self.finished = False
         self.submitted = False
@@ -2931,6 +2967,8 @@ class Sheet:
                         "pending": locked, "boot": self.boot, "submitted": self.submitted}
             if self.finished:
                 body["finished"] = True
+            if self.session_alive and not self.session_alive():
+                body["session_closed"] = True
             h._send(200, "application/json", json.dumps(body).encode())
         elif path == "/answers":
             body = {"sent": False}
@@ -3066,6 +3104,10 @@ class Sheet:
                 h._send(500, "text/plain", b"could not record request")
                 return
             h._send(200, "application/json", b'{"ok": true}')
+            if cid == "__note":
+                self.finished = False   # a note on a finished review reopens it
+                if self.on_note:
+                    self.on_note(self)
         elif path == "/submit":
             with self.submit_lock:
                 if self.submitted:
@@ -3414,7 +3456,7 @@ class Hub:
     def post(self, items_file, out, cwd, session=0):
         tid = self.thread_id(items_file)
         sheet = Sheet(items_file, out, cwd, self.executor, self.token, base=f"/t/{tid}", hub=True,
-                      on_submit=self.answered)
+                      on_submit=self.answered, on_note=self.noted, session_alive=lambda: self.session_alive(tid))
         spec = sheet.state["spec"]
         with self.lock:
             t = self.threads.setdefault(tid, {"id": tid, "created": time.time(), "history": []})
@@ -3448,6 +3490,41 @@ class Hub:
             t["notes"] = (t.get("notes", "") + " " + notes)[-8000:]
             t.update(state="working", updated=time.time(), answered_boot=sheet.boot)
             self.save()
+
+    def session_alive(self, tid):
+        pid = (self.threads.get(tid) or {}).get("session_pid") or 0
+        if not pid:
+            return True   # unknown, so assume it is there
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True
+
+    def noted(self, sheet):
+        """A note from the user: a finished thread goes back to Claude."""
+        tid = self.thread_id(sheet.items_file)
+        with self.lock:
+            t = self.threads.get(tid)
+            if t and t.get("state") == "finished":
+                t.update(state="working", updated=time.time())
+                self.save()
+
+    def continue_thread(self, tid, text):
+        """A note on a thread whose sheet is no longer loaded (after a hub restart)."""
+        with self.lock:
+            t = self.threads.get(tid)
+            if not t or not t.get("items_file"):
+                return False
+            items = Path(t["items_file"])
+            with open(items.with_name(items.stem + ".edit-requests.jsonl"), "a") as f:
+                f.write(json.dumps({"ts": time.time(), "card_id": "__note", "text": text}) + "\n")
+            if t.get("state") == "finished":
+                t.update(state="working", updated=time.time())
+            self.save()
+        return True
 
     def finish(self, items_file):
         tid = self.thread_id(items_file)
@@ -3605,6 +3682,11 @@ def run_hub(args, parser):
                                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                                     cwd=str(hub_dir()))
             h._send(200, "application/json", b'{"ok": true}')
+            return True
+        if route_.path == "/api/continue":
+            text = str(data.get("text") or "").strip()[:20000]
+            ok = bool(text) and hub.continue_thread(str(data.get("id", "")), text)
+            h._send(200 if ok else 400, "application/json", json.dumps({"ok": ok}).encode())
             return True
         if route_.path == "/api/forget":
             hub.forget(str(data.get("id", "")))

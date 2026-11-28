@@ -108,6 +108,10 @@ def main():
         fin = subprocess.run([sys.executable, SCRIPT, str(items), "--finish"], capture_output=True, text=True, env=env, cwd=work)
         assert "finished" in fin.stdout, fin.stdout + fin.stderr
         assert json.loads(get(f"{turl}/status?t={token}")[1]).get("finished") is True
+        boot_f = json.loads(get(f"{turl}/status?t={token}")[1])["boot"]
+        assert get(f"{turl}/request-edit?t={token}&b={boot_f}", json.dumps({"card_id": "__note", "text": "Not done yet"}).encode())[0] == 200
+        assert json.loads(get(f"{turl}/status?t={token}")[1]).get("finished") is None, "a note did not reopen the thread"
+        assert json.loads(get(f"{base}/api/threads?t={token}")[1])["threads"][0]["state"] == "working"
         # A restarted hub comes back on the same port, so phones and open pages find it again.
         hub.kill(); hub.wait()
         hub2 = subprocess.Popen([sys.executable, SCRIPT, "--hub"], stdout=subprocess.PIPE, text=True, env=env, cwd=work)
