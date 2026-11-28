@@ -29,7 +29,9 @@ Two variants with the same input and output files:
    Never start the server with `&` inside a compound command. The wrapper exits, the server is orphaned and you never hear when the user sends.
    If `REVIEW_SHEET_BROWSER` is set, `--open` uses that browser. When you open a sheet link yourself, use `open -a "$REVIEW_SHEET_BROWSER" <link>`, not the default browser.
    Other sessions may have their own sheets open on the same computer. To stop a sheet, stop your own background task. Never `pkill` or `killall` the script by name, because that closes everyone else's sheets too.
-3. Straight after launching, watch the edit-requests file (`<items stem>.edit-requests.jsonl`, printed at startup). Create it with `touch` first, then run `tail -n 0 -f <that file>` under a persistent Monitor. This is how edit requests reach you while the user is still reviewing.
+3. Straight after launching, start listening for edit requests, which arrive in `<items stem>.edit-requests.jsonl` (printed at startup) while the user is still reviewing. Use a background task that ends on the next request, not a Monitor, because a Monitor expires after 30 minutes and requests then go unseen. Run this with `run_in_background` (replace F with the printed path):
+   `F=<edit requests file>; touch "$F"; n=$(wc -l < "$F"); until [ "$(wc -l < "$F")" -gt "$n" ]; do sleep 1; done; tail -n +$((n+1)) "$F"`
+   When it finishes, apply the request (see Edit requests below), then start the same command again straight away. Keep it running until the answers arrive. Never stop listening while a sheet is open.
 4. Tell the user the sheet is open and end your turn. Do not repeat the items in chat.
 5. While the sheet is open, change it by editing the same items JSON file. The page reloads the content within two seconds and plays a soft ding. Verdicts, notes, attachments, the current card and playing audio all survive, and only cards whose text changed get new narration. Adding or removing cards does one clean page reload with everything restored.
 6. The server exits when the user presses Send. Read the out file. Each item has a `verdict` (`good`, `iterate`, `change` or `drop`) and a `comment`, and there is a `general` comment. An item may carry `attachments` and the file may carry `general_attachments`, both lists of absolute file paths stored in `<out stem>.attachments/`. Open every attachment before acting on its comment, because the photo or file is usually the point.
@@ -80,6 +82,7 @@ The list of shortcuts is hidden until the user presses the Keys button or `?`.
 - Put the plain statement and the ask first (these are narrated). Put dense detail in `<div class="evidence no-audio">` below it, which shows on screen but is never read aloud.
 - A term that names a specific thing (a person, a document, a product) can get `<span class="lookup" data-info="plain explanation">term</span>`. It shows a dotted underline and a small popover when tapped, and is never read aloud.
 - Write for the ear. Say "nine days ago" or "this Wednesday" instead of raw dates.
+- When a card asks the user to open, try or look at something, put the link on that card as `<a href="..." target="_blank">`, with the full address in an evidence block too. Never say "open the link" without the link.
 - Pictures help. Bodies are HTML, so use `<img>` tags or inline SVG. Grids stack on a phone automatically.
 
 ## Narration
