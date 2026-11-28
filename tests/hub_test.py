@@ -82,6 +82,8 @@ def main():
         status, _ = get(f"{turl}/submit?t={token}&b={boot1}", json.dumps(answers).encode())
         assert status == 200
         assert "Comments written" in p1.stdout.read(), "client did not finish after Send"
+        assert get(f"{turl}/request-edit?t={token}&b={boot1}", json.dumps({"card_id": "__note", "text": "Also check the clock"}).encode())[0] == 200
+        assert "Also check the clock" in (work / "items.edit-requests.jsonl").read_text(), "note after Send did not reach the session"
         sent = json.loads(get(f"{turl}/answers?t={token}")[1])
         assert sent["sent"] and sent["items"][0]["comment"] == "Start on the platform clock", "sent answers not shown"
         assert json.loads(out1.read_text())["items"]["opening"]["verdict"] == "change"

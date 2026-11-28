@@ -253,6 +253,18 @@ footer#legend { display: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .done .spinner { animation: pulse 1.6s ease-in-out infinite; } }
 .done .tick.rest { background: var(--fg); }
+.done .showsent { margin-top: 18px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; min-height: 40px; padding: 0 16px; font: inherit; font-size: 15px; color: var(--fg); cursor: pointer; }
+.sentlist { text-align: left; max-width: 34em; margin: 16px auto 0; display: grid; gap: 8px; }
+.sentlist[hidden] { display: none; }
+.sentnote { max-width: 34em; margin: 22px auto 0; text-align: left; display: grid; gap: 8px; }
+.sentnote label { font-size: 15px; color: var(--fg); }
+.sentnote textarea { min-height: 96px; }
+.sentnote .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.sentnote .status { font-size: 14px; color: var(--muted); }
+.sentnote button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; min-height: 44px; padding: 0 18px; font: inherit; font-size: 15px; cursor: pointer; }
+.sentrow { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; display: grid; gap: 2px; }
+.sentrow span { color: var(--muted); font-size: 14px; }
+.sentrow p { margin: 4px 0 0; }
 html.keys-on footer#legend { display: flex; }
 #keysbtn[aria-pressed="true"] { color: var(--fg); background: var(--bg); }
 .touch #keysbtn { display: none; }
@@ -1357,6 +1369,7 @@ function poll() {
   if (sent) return;
   fetch(withT('/status')).then(function (r) { return r.json(); }).then(function (st) {
     if (st.boot && st.boot !== BOOT_ID) { if (st.finished) showFinished(); else openNextRound(); return; }   /* this round was sent from another device */
+    if (st.submitted && !sent) { showSentElsewhere(); return; }
     for (var id in st.audio) audioState[id] = st.audio[id];
     if (audioState[cardId(idx)] === 'ready' && !player.src) loadAudio(false);
     updateAudioUI();
@@ -1512,6 +1525,7 @@ function send() {
       '<div class="waiting" role="status"><span class="spinner" aria-hidden="true"></span><span>Claude is working on the next round</span></div>' +
       '<p class="next">Keep this page open and the next round appears here by itself. If Claude has finished, you can close it.</p></div>';
     sent = true;
+    addSentAnswers();
     if (typeof window.onReviewSent === 'function') window.onReviewSent(payload);
     else waitForNextRound();
     document.querySelector('.done .tally').textContent = line.charAt(0).toUpperCase() + line.slice(1);
@@ -1550,6 +1564,67 @@ function send() {
 
 /* After Send, the next round is served at this same address. Watch for a new server and open it. */
 var waitStarted = 0, waitTimer = null, waitBusy = false;
+/* A button under the spinner that lists what was sent this round. */
+function addSentAnswers() {
+  var done = document.querySelector('.done');
+  if (!done || done.querySelector('.showsent')) return;
+  var btn = document.createElement('button');
+  btn.type = 'button'; btn.className = 'showsent'; btn.textContent = 'Show what you sent';
+  var list = document.createElement('div'); list.className = 'sentlist'; list.hidden = true;
+  btn.addEventListener('click', function () {
+    if (!list.hidden) { list.hidden = true; btn.textContent = 'Show what you sent'; return; }
+    fetch(withT('/answers')).then(function (r) { return r.json(); }).then(function (a) {
+      var label = { good: 'Good as is', change: 'Change', drop: 'Drop', iterate: 'Keep going' };
+      list.innerHTML = '';
+      (a.items || []).forEach(function (it) {
+        var row = document.createElement('div'); row.className = 'sentrow';
+        var h = document.createElement('b'); h.textContent = it.heading;
+        var v = document.createElement('span'); v.textContent = (label[it.verdict] || it.verdict) + (it.files ? ', ' + it.files + (it.files === 1 ? ' file' : ' files') : '');
+        row.appendChild(h); row.appendChild(v);
+        if (it.comment) { var c = document.createElement('p'); c.textContent = it.comment; row.appendChild(c); }
+        list.appendChild(row);
+      });
+      if (a.general) { var g = document.createElement('div'); g.className = 'sentrow'; var gb = document.createElement('b'); gb.textContent = 'Anything else'; var gp = document.createElement('p'); gp.textContent = a.general; g.appendChild(gb); g.appendChild(gp); list.appendChild(g); }
+      if (!list.children.length) list.textContent = 'Nothing to show yet.';
+      list.hidden = false; btn.textContent = 'Hide what you sent';
+    }).catch(function () { list.textContent = 'Could not load your answers.'; list.hidden = false; });
+  });
+  done.appendChild(btn); done.appendChild(list);
+  if (window.onReviewSent) return;   /* the web demo has no session to talk to */
+  var form = document.createElement('form'); form.className = 'sentnote';
+  form.innerHTML = '<label for="sentnote-text">Anything to add while Claude works?</label>' +
+    '<textarea id="sentnote-text" placeholder="Extra context, a correction, something you forgot"></textarea>' +
+    '<div class="row"><span class="status" role="status"></span><button type="submit">Send to Claude</button></div>';
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var ta = form.querySelector('textarea'), st = form.querySelector('.status'), text = ta.value.trim();
+    if (!text) return;
+    fetch(withT('/request-edit'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ card_id: '__note', text: text }) }).then(function (r) {
+      if (!r.ok) throw new Error();
+      ta.value = ''; st.textContent = 'Sent. Claude has it now.';
+    }).catch(function () { st.textContent = 'Could not send. The session may have stopped.'; });
+  });
+  done.appendChild(form);
+}
+
+/* This round was already sent, from another tab or device. Lock it and wait for the next round. */
+function showSentElsewhere() {
+  sent = true;
+  player.pause(); stopSpeech(); closeEditPanel();
+  document.getElementById('main').innerHTML =
+    '<div class="done"><div class="tick" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>' +
+    '<h2>Sent to Claude</h2>' +
+    '<div class="waiting" role="status"><span class="spinner" aria-hidden="true"></span><span>Claude is working on the next round</span></div>' +
+    '<p class="next">Take five minutes. The next round appears here, and in your inbox, when it is ready.</p></div>';
+  addSentAnswers();
+  var nav = document.querySelector('header .nav'); if (nav) nav.style.visibility = 'hidden';
+  document.getElementById('progress').textContent = 'Sent';
+  var lg = document.getElementById('legend'); if (lg) lg.remove();
+  var tb = document.getElementById('touchbar'); if (tb) tb.remove();
+  try { localStorage.removeItem(STATE_KEY); } catch (err) {}
+  waitForNextRound();
+}
 function openNextRound() {
   try { sessionStorage.setItem('rs-next-round', '1'); } catch (err) {}
   location.reload();

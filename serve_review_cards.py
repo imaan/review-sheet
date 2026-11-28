@@ -804,6 +804,12 @@ footer#legend { display: none; }
 .done .showsent { margin-top: 18px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; min-height: 40px; padding: 0 16px; font: inherit; font-size: 15px; color: var(--fg); cursor: pointer; }
 .sentlist { text-align: left; max-width: 34em; margin: 16px auto 0; display: grid; gap: 8px; }
 .sentlist[hidden] { display: none; }
+.sentnote { max-width: 34em; margin: 22px auto 0; text-align: left; display: grid; gap: 8px; }
+.sentnote label { font-size: 15px; color: var(--fg); }
+.sentnote textarea { min-height: 96px; }
+.sentnote .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.sentnote .status { font-size: 14px; color: var(--muted); }
+.sentnote button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; min-height: 44px; padding: 0 18px; font: inherit; font-size: 15px; cursor: pointer; }
 .sentrow { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; display: grid; gap: 2px; }
 .sentrow span { color: var(--muted); font-size: 14px; }
 .sentrow p { margin: 4px 0 0; }
@@ -1883,6 +1889,22 @@ function addSentAnswers() {
     }).catch(function () { list.textContent = 'Could not load your answers.'; list.hidden = false; });
   });
   done.appendChild(btn); done.appendChild(list);
+  if (window.onReviewSent) return;   /* the web demo has no session to talk to */
+  var form = document.createElement('form'); form.className = 'sentnote';
+  form.innerHTML = '<label for="sentnote-text">Anything to add while Claude works?</label>' +
+    '<textarea id="sentnote-text" placeholder="Extra context, a correction, something you forgot"></textarea>' +
+    '<div class="row"><span class="status" role="status"></span><button type="submit">Send to Claude</button></div>';
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var ta = form.querySelector('textarea'), st = form.querySelector('.status'), text = ta.value.trim();
+    if (!text) return;
+    fetch(withT('/request-edit'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ card_id: '__note', text: text }) }).then(function (r) {
+      if (!r.ok) throw new Error();
+      ta.value = ''; st.textContent = 'Sent. Claude has it now.';
+    }).catch(function () { st.textContent = 'Could not send. The session may have stopped.'; });
+  });
+  done.appendChild(form);
 }
 
 /* This round was already sent, from another tab or device. Lock it and wait for the next round. */
@@ -2855,7 +2877,7 @@ class Sheet:
                     changed_ids.add(it["id"])
             with self.pending_lock:
                 for cid in list(self.pending):
-                    if cid in changed_ids or cid == "__general":
+                    if cid in changed_ids or cid in ("__general", "__note"):
                         self.pending.pop(cid)
             new_marked = mark_spec(new_spec, self.state["spec"])
             self.state.update(spec=new_spec, marked=new_marked, page=self.build(new_marked, new_narr),
@@ -3031,8 +3053,9 @@ class Sheet:
             if not text and not shots:
                 h._send(400, "text/plain", b"empty request")
                 return
-            with self.pending_lock:
-                self.pending[cid] = text or "(attachments only)"
+            if cid != "__note":   # a note to Claude after sending locks nothing
+                with self.pending_lock:
+                    self.pending[cid] = text or "(attachments only)"
             record = {"ts": time.time(), "card_id": cid, "text": text}
             if shots:
                 record["attachments"] = shots
