@@ -2395,11 +2395,15 @@ function setConn(ok) {
 function row(t) {
   var snoozed = t.snoozed_until > now;
   var badge = snoozed ? '<span>snoozed</span>'
+    : t.state === 'working' && (t.session_closed || (now - t.updated > 20 * 60)) ? '<span class="badge" style="background:var(--warn)">stalled</span>'
     : t.state === 'working' ? '<span><span class="spin" aria-hidden="true"></span> working</span>'
     : t.state === 'finished' ? '<span>finished</span>'
     : t.state === 'interrupted' ? '<span class="badge" style="background:var(--warn)">reconnecting</span>'
     : '<span class="badge">' + t.cards + '</span>';
-  var meta = t.state === 'working' ? 'Claude is on the next round'
+  var quiet = t.state === 'working' && !t.session_closed && now - t.updated > 20 * 60;
+  var meta = t.state === 'working' && t.session_closed ? 'The session that sent this has closed'
+    : quiet ? 'No reply for ' + ago(t.updated) + '. Check the session.'
+    : t.state === 'working' ? 'Claude is on the next round'
     : t.state === 'finished' ? 'Review finished' + (t.history && t.history.length ? ', ' + t.history.length + (t.history.length === 1 ? ' round' : ' rounds') : '')
     : t.state === 'interrupted' ? 'The hub restarted. Its session will send it again.'
     : t.cards + (t.cards === 1 ? ' card' : ' cards') + (t.round ? ', ' + esc(t.round) : '');
@@ -2501,7 +2505,7 @@ function drawPanes() {
   document.body.classList.toggle('has-panes', wide());
   document.body.classList.toggle('resting', panes.length === 0);
   var waitingN = threads.filter(function (t) { return t.state === 'waiting' && !(t.snoozed_until > now); }).length;
-  var workingN = threads.filter(function (t) { return t.state === 'working'; }).length;
+  var workingN = threads.filter(function (t) { return t.state === 'working' && !t.session_closed && now - t.updated <= 20 * 60; }).length;
   document.getElementById('rest-h').textContent = waitingN ? 'Pick a thread on the left' : 'Nothing needs you right now';
   document.getElementById('rest-p').textContent = waitingN ? (waitingN === 1 ? 'One thread is waiting for you.' : waitingN + ' threads are waiting for you.')
     : workingN ? 'Claude is working on ' + (workingN === 1 ? 'one thread' : workingN + ' threads') + '. Go and take five minutes. It will appear on the left, and buzz your phone, when it needs you.'
@@ -3384,7 +3388,7 @@ class Hub:
         tmp.write_text(json.dumps(self.threads))
         os.replace(tmp, self.path)
 
-    def post(self, items_file, out, cwd):
+    def post(self, items_file, out, cwd, session=0):
         tid = self.thread_id(items_file)
         sheet = Sheet(items_file, out, cwd, self.executor, self.token, base=f"/t/{tid}", hub=True,
                       on_submit=self.answered)
@@ -3394,7 +3398,7 @@ class Hub:
             t.update(items_file=str(Path(items_file).resolve()), out=str(Path(out).resolve()),
                      title=spec.get("title", ""), source=sheet.source(), colour=sheet.colour(),
                      round=sheet.round, cards=len(spec["items"]), state="waiting", updated=time.time(),
-                     boot=sheet.boot, snoozed_until=0)
+                     boot=sheet.boot, snoozed_until=0, session_pid=int(session or 0))
             t["text"] = " ".join([spec.get("title", ""), strip_html(spec.get("recap", ""))] +
                                  [" ".join((i.get("heading", ""), i.get("ask", ""), strip_html(i.get("body", ""))))
                                   for i in spec["items"]])[:12000]
@@ -3464,6 +3468,16 @@ class Hub:
                 row = {k: t.get(k) for k in ("id", "title", "source", "colour", "round", "cards", "state",
                                              "updated", "snoozed_until", "text")}
                 row["text"] = (t.get("text") or "") + " " + (t.get("notes") or "")
+                pid = t.get("session_pid") or 0
+                alive = True
+                if pid:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                    except OSError:
+                        pass
+                row["session_closed"] = not alive
                 row["live"] = t["id"] in self.sheets
                 row["history"] = t.get("history", [])[-5:]
                 out.append(row)
@@ -3591,7 +3605,8 @@ def run_hub(args, parser):
             if route_.path == "/api/admin/ping":
                 h._send(200, "application/json", b'{"ok": true}')
             elif route_.path == "/api/admin/post":
-                tid, sheet = hub.post(data["items_file"], data["out"], data.get("cwd") or str(Path.home()))
+                tid, sheet = hub.post(data["items_file"], data["out"], data.get("cwd") or str(Path.home()),
+                                      data.get("session_pid") or 0)
                 body = {"id": tid, "url": f"{base_url}/t/{tid}/?t={token}", "boot": sheet.boot,
                         "requests": str(sheet.requests_path), "attachments": str(sheet.attach_dir)}
                 h._send(200, "application/json", json.dumps(body).encode())
@@ -3653,9 +3668,30 @@ def run_hub(args, parser):
             pass
 
 
+def session_pid():
+    """The process id of the agent session (Claude Code, Codex) this command runs under, or 0.
+    The hub uses it to tell a thread Claude is working on from one whose session has closed."""
+    pid = os.getppid()
+    for _ in range(12):
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+        except Exception:
+            return 0
+        if not out:
+            return 0
+        ppid, comm = out.split(None, 1)
+        if re.search(r"(^|/)(claude|codex)\b", comm, re.I):
+            return pid
+        pid = int(ppid)
+        if pid <= 1:
+            return 0
+    return 0
+
+
 def post_to_hub(info, args):
     """Client mode: hand this sheet to the running hub and wait for the answers, like a standalone server would."""
-    payload = {"items_file": str(args.items_file.resolve()), "out": str(args.out.resolve()), "cwd": str(Path.cwd())}
+    payload = {"items_file": str(args.items_file.resolve()), "out": str(args.out.resolve()), "cwd": str(Path.cwd()),
+               "session_pid": session_pid()}
     before = args.out.stat().st_mtime if args.out.exists() else 0
     res = hub_request(info, "POST", "/api/admin/post", payload, timeout=30)
     if "error" in res:

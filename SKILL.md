@@ -42,7 +42,7 @@ Two variants with the same input and output files:
    - `drop` means it goes.
 8. Later rounds show only what changed. Write the next round's items as just the cards that changed, plus any card a change ripples into. Never serve untouched, already approved cards again. Keep the same items file path and the same flags across rounds and give each round a new `--out` (round2.json, round3.json). The next round then comes back at the same link, and the page the user left open loads it by itself, so say the next round is ready rather than sending a new link (still include the link in case they closed the tab).
 9. When a round comes back all good, fold the approved copy back into whatever the sheet was drafted from, so the two cannot drift apart.
-10. When the review is over (no more rounds), run `python3 ~/.claude/skills/review-sheet/serve_review_cards.py items.json --finish` with the same `--lan` or `--phone` flag, as a background task. The page the user left open stops waiting and says the review is finished. It exits on its own within fifteen minutes.
+10. A sheet the user has answered shows as "Claude is working" until you send the next round or finish. Never leave it there. After reading the answers, either send the next round soon or, if you are only replying in chat or the review is over, finish it. When the review is over (no more rounds), or you reply in chat instead of with another round, run `python3 ~/.claude/skills/review-sheet/serve_review_cards.py items.json --finish` with the same `--lan` or `--phone` flag, as a background task. The page the user left open stops waiting and says the review is finished. It exits on its own within fifteen minutes.
 
 ## The hub
 
