@@ -143,3 +143,13 @@ View. Cards
 - Look over a change before it is kept.
 - Approve or refuse a risky step.
 - See what each session costs and how long it has run.
+## Changes from round 14 (29 November 2026)
+
+- Approved as written: work on several at once, hear when something needs me, pick up a thread, wait while it works, add a thought or correct course, read or listen, say more.
+- Starting splits into three jobs. Start a new top-level home (rare, its own context, and new only if under half of it matches an existing one). Start a project inside one (a context dump of voice notes and files, pulling in that home's context and earlier recipes, kicked off like the setup skills). Pick back up something spun down (part of coming back to my work). The top level still needs a name.
+- Continue, revive and finish moves to the top level as spin down and pick back up, with a limit on how many projects are open at once.
+- Finding old work follows Granola. Chat sits beside the main view at every level (thread, project, top level, everything) with a time range. Chat adds context and is never the core view.
+- Telling threads apart may add a generated icon to the colour.
+- The day start and end can learn from Sunsama, Routine and Akiflow.
+- Review a change, approve a risky step and session costs go on the later list, so the core is designed first.
+- Other tools are worth studying later for how they manage worktrees behind the scenes, not for their screens.
