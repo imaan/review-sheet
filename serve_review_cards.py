@@ -32,6 +32,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -820,6 +821,11 @@ html.keys-on footer#legend { display: flex; }
 .done h2 { font-size: 24px; margin: 18px 0 6px; }
 .done .tally { margin: 0 0 4px; }
 .done .next { color: var(--muted); margin: 0 auto; max-width: 30em; }
+.done pre.resume { margin: 12px auto; max-width: 34em; padding: 10px 12px; background: var(--card, #fff); border-radius: 8px; font-size: 13px; white-space: pre-wrap; word-break: break-all; user-select: all; text-align: left; }
+.done ul.todo { list-style: none; margin: 16px auto 0; padding: 0; max-width: 30em; text-align: left; }
+.done ul.todo li { padding: 4px 0; color: var(--muted); }
+.done ul.todo li.in_progress { color: inherit; }
+.done ul.todo li.completed { text-decoration: line-through; }
 .done .waiting { display: inline-flex; align-items: center; gap: 10px; margin: 22px 0 8px; color: var(--fg); }
 .done .waiting i { width: 8px; height: 8px; border-radius: 50%; background: var(--iter); animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
@@ -1899,7 +1905,9 @@ var lastStatus = {};
 function noteForm(label, button, after) {
   var form = document.createElement('form'); form.className = 'sentnote';
   if (lastStatus.session_closed) {
-    form.innerHTML = '<p class="status">The session that sent this has closed, so nothing can reach it. Start it again from the terminal to continue.</p>';
+    form.innerHTML = '<p class="status">The session that sent this has closed, so nothing can reach it. ' +
+      (lastStatus.resume ? 'To carry on where it stopped, run this in a terminal:</p><pre class="resume"></pre>' : 'Start it again from the terminal to continue.</p>');
+    if (lastStatus.resume) form.querySelector('pre').textContent = lastStatus.resume;
     return form;
   }
   form.innerHTML = '<label for="sentnote-text"></label><textarea id="sentnote-text" placeholder="Extra context, a correction, something you forgot"></textarea>' +
@@ -1942,16 +1950,37 @@ function openNextRound() {
   location.reload();
 }
 /* Say plainly when the next round is late, what that means and how to get things moving. */
+function escText(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML.replace(/"/g, '&quot;'); }
 function showStall(st) {
   var label = document.querySelector('.done .waiting span:last-child'), next = document.querySelector('.done .next');
   if (!label || !next) return;
   var mins = Math.round((st.since_sent || 0) / 60);
+  var steps = st.steps || [], last = steps.length ? steps[steps.length - 1].text : '';
   if (st.session_closed) {
-    label.textContent = 'Stalled: the session has closed';
-    next.textContent = 'The Claude session that sent this has closed, so nothing here can reach it. Start it again from its terminal to carry on.';
+    label.textContent = 'The session has closed';
+    next.textContent = st.resume ? 'The Claude session that sent this has closed. To carry on where it stopped, run this in a terminal:' :
+      'The Claude session that sent this has closed, so nothing here can reach it. Start it again from its terminal to carry on.';
+    if (st.resume && !document.getElementById('resume-cmd')) {
+      var pre = document.createElement('pre'); pre.id = 'resume-cmd'; pre.className = 'resume'; pre.textContent = st.resume;
+      next.parentNode.insertBefore(pre, next.nextSibling);
+    }
+  } else if (st.busy) {
+    label.textContent = 'Claude is working on it';
+    next.textContent = last ? 'Last step: ' + last : 'Take five minutes. The next round appears here when it is ready.';
+  } else if (st.listening) {
+    label.textContent = 'Claude is idle and listening';
+    next.textContent = 'It has stopped without sending a new round. Write below and it picks your note up straight away.';
   } else if (mins >= 20) {
     label.textContent = 'Stalled: no reply for ' + mins + ' min';
-    next.textContent = 'You answered ' + mins + ' minutes ago and the next round has not arrived. Its session may still be busy, or it may have moved on without telling the hub. Write below to nudge it, or check its terminal.';
+    next.textContent = 'You answered ' + mins + ' minutes ago and the next round has not arrived. This session is not connected to the hub, so a note may not reach it. Check its terminal.';
+  }
+  if (st.busy || st.listening || st.session_closed) next.setAttribute('data-long', '1');
+  var todos = st.todos || [], box = document.getElementById('todo');
+  if (todos.length) {
+    if (!box) { box = document.createElement('ul'); box.id = 'todo'; box.className = 'todo'; next.parentNode.insertBefore(box, next.nextSibling); }
+    box.innerHTML = todos.map(function (t) {
+      return '<li class="' + escText(t.status) + '"><span aria-hidden="true">' + (t.status === 'completed' ? '&#10003;' : t.status === 'in_progress' ? '&#9679;' : '&#9675;') + '</span> ' + escText(t.text) + '</li>';
+    }).join('');
   }
 }
 function waitForNextRound() {
@@ -2449,14 +2478,19 @@ function setConn(ok) {
 function row(t) {
   var snoozed = t.snoozed_until > now;
   var badge = snoozed ? '<span>snoozed</span>'
-    : t.state === 'working' && (t.session_closed || (now - t.updated > 20 * 60)) ? '<span class="badge" style="background:var(--warn)">stalled</span>'
+    : t.state === 'working' && t.session_closed ? '<span class="badge" style="background:var(--warn)">closed</span>'
+    : t.state === 'working' && t.listening && !t.busy ? '<span>idle</span>'
+    : t.state === 'working' && !t.busy && now - t.updated > 20 * 60 ? '<span class="badge" style="background:var(--warn)">stalled</span>'
     : t.state === 'working' ? '<span><span class="spin" aria-hidden="true"></span> working</span>'
     : t.state === 'finished' ? '<span>finished</span>'
     : t.state === 'interrupted' ? '<span class="badge" style="background:var(--warn)">reconnecting</span>'
     : '<span class="badge">' + t.cards + '</span>';
-  var quiet = t.state === 'working' && !t.session_closed && now - t.updated > 20 * 60;
-  var meta = t.state === 'working' && t.session_closed ? 'The session that sent this has closed'
-    : quiet ? 'No reply for ' + ago(t.updated) + '. Check the session.'
+  var quiet = t.state === 'working' && !t.session_closed && !t.busy && !t.listening && now - t.updated > 20 * 60;
+  var lastStep = t.steps && t.steps.length ? t.steps[t.steps.length - 1].text : '';
+  var meta = t.state === 'working' && t.session_closed ? 'The session has closed. Open to see how to restart it.'
+    : quiet ? 'No reply for ' + ago(t.updated) + '. Not connected, so check its terminal.'
+    : t.state === 'working' && t.busy ? (lastStep ? 'Working: ' + esc(lastStep) : 'Claude is on the next round')
+    : t.state === 'working' && t.listening ? 'Idle and listening. A note wakes it.'
     : t.state === 'working' ? 'Claude is on the next round'
     : t.state === 'finished' ? 'Review finished' + (t.history && t.history.length ? ', ' + t.history.length + (t.history.length === 1 ? ' round' : ' rounds') : '')
     : t.state === 'interrupted' ? 'The hub restarted. Its session will send it again.'
@@ -2560,7 +2594,7 @@ function drawPanes() {
   document.body.classList.toggle('has-panes', wide());
   document.body.classList.toggle('resting', panes.length === 0);
   var waitingN = threads.filter(function (t) { return t.state === 'waiting' && !(t.snoozed_until > now); }).length;
-  var workingN = threads.filter(function (t) { return t.state === 'working' && !t.session_closed && now - t.updated <= 20 * 60; }).length;
+  var workingN = threads.filter(function (t) { return t.state === 'working' && !t.session_closed && (t.busy || now - t.updated <= 20 * 60); }).length;
   document.getElementById('rest-h').textContent = waitingN ? 'Pick a thread on the left' : 'Nothing needs you right now';
   document.getElementById('rest-p').textContent = waitingN ? (waitingN === 1 ? 'One thread is waiting for you.' : waitingN + ' threads are waiting for you.')
     : workingN ? 'Claude is working on ' + (workingN === 1 ? 'one thread' : workingN + ' threads') + '. Go and take five minutes. It will appear on the left, and buzz your phone, when it needs you.'
@@ -2841,8 +2875,9 @@ class Sheet:
     A standalone server holds one Sheet at "/". The hub holds one per thread at "/t/<id>"."""
 
     def __init__(self, items_file, out, cwd, executor, token, base="", hub=False, on_submit=None, on_note=None,
-                 session_alive=None, colour_for=None):
+                 session_alive=None, colour_for=None, session_info=None):
         self.colour_for = colour_for
+        self.session_info = session_info
         self.items_file = Path(items_file)
         self.out = Path(out)
         self.cwd = Path(cwd)
@@ -3013,6 +3048,8 @@ class Sheet:
                 body["finished"] = True
             if self.session_alive and not self.session_alive():
                 body["session_closed"] = True
+            if self.session_info:
+                body.update(self.session_info())
             if self.submitted:
                 body["since_sent"] = int(time.time() - self.submitted_at)
             h._send(200, "application/json", json.dumps(body).encode())
@@ -3457,6 +3494,7 @@ class Hub:
         self.executor = executor
         self.lock = threading.Lock()
         self.colour_lock = threading.Lock()
+        self.sessions = {}   # Claude process id -> what its hooks last reported (busy, idle, listening, steps)
         self.path = hub_dir() / "threads.json"
         self.threads = {}    # id -> metadata, saved to disk
         self.sheets = {}     # id -> Sheet for the current round
@@ -3539,6 +3577,7 @@ class Hub:
         tid = self.thread_id(items_file)
         sheet = Sheet(items_file, out, cwd, self.executor, self.token, base=f"/t/{tid}", hub=True,
                       on_submit=self.answered, on_note=self.noted, session_alive=lambda: self.session_alive(tid),
+                      session_info=lambda: self.session_info(tid),
                       colour_for=self.colour_for)
         spec = sheet.state["spec"]
         with self.lock:
@@ -3550,6 +3589,12 @@ class Hub:
                      round=sheet.round, cards=len(spec["items"]), state="waiting", updated=time.time(),
                      boot=sheet.boot, snoozed_until=0, session_pid=int(session or 0),
                      own_colour=bool(re.fullmatch(r"#[0-9a-fA-F]{6}", str(spec.get("color") or ""))))
+            try:   # the hooks deliver only notes written after this round arrived
+                with open(sheet.requests_path, "rb") as f:
+                    t["requests_seen"] = sum(1 for _ in f)
+            except OSError:
+                t["requests_seen"] = 0
+            t["requests"] = str(sheet.requests_path)
             t["text"] = " ".join([spec.get("title", ""), strip_html(spec.get("recap", ""))] +
                                  [" ".join((i.get("heading", ""), i.get("ask", ""), strip_html(i.get("body", ""))))
                                   for i in spec["items"]])[:12000]
@@ -3589,6 +3634,56 @@ class Hub:
         except OSError:
             pass
         return True
+
+    def beat(self, data):
+        """A session's hooks report in: busy after each step, idle when its turn ends."""
+        pid = int(data.get("pid") or 0)
+        if not pid:
+            return
+        with self.lock:
+            s = self.sessions.setdefault(pid, {"steps": []})
+            s["session_id"] = data.get("session_id") or s.get("session_id")
+            s["cwd"] = data.get("cwd") or s.get("cwd")
+            if data.get("event") == "stop":
+                s["idle"] = True
+            else:
+                s["idle"] = False
+                s["beat"] = time.time()
+            if data.get("step"):
+                s["steps"] = (s["steps"] + [{"at": time.time(), "text": str(data["step"])[:140]}])[-8:]
+            if isinstance(data.get("todos"), list):
+                s["todos"] = data["todos"][:30]
+            for t in self.threads.values():
+                if t.get("session_pid") == pid:
+                    if s.get("session_id"):
+                        t["session_id"] = s["session_id"]
+                    if s.get("cwd"):
+                        t["session_cwd"] = s["cwd"]
+
+    def listen(self, data):
+        """A session's watcher asks what to watch. Doing so marks the session as listening."""
+        pid = int(data.get("pid") or 0)
+        with self.lock:
+            s = self.sessions.setdefault(pid, {"steps": []})
+            s["listen"] = time.time()
+            if data.get("session_id"):
+                s["session_id"] = data["session_id"]
+            return [{"id": t["id"], "title": t.get("title", ""), "items_file": t.get("items_file"),
+                     "requests": t.get("requests"), "requests_seen": t.get("requests_seen", 0)}
+                    for t in self.threads.values() if pid and t.get("session_pid") == pid and t.get("requests")]
+
+    def session_info(self, tid):
+        """Is the session behind this thread working, idle and listening, or neither? Hooks report it."""
+        t = self.threads.get(tid) or {}
+        s = self.sessions.get(t.get("session_pid") or 0) or {}
+        now = time.time()
+        info = {"busy": bool(s.get("beat") and not s.get("idle") and now - s["beat"] < 180),
+                "listening": bool(s.get("listen") and now - s["listen"] < 30),
+                "steps": s.get("steps", [])[-5:], "todos": s.get("todos", [])}
+        sid = t.get("session_id")
+        if sid and re.fullmatch(r"[0-9a-fA-F-]{8,64}", str(sid)):
+            info["resume"] = f"cd {shlex.quote(t.get('session_cwd') or str(Path.home()))} && claude --resume {sid}"
+        return info
 
     def noted(self, sheet):
         """A note from the user: a finished thread goes back to Claude."""
@@ -3673,6 +3768,7 @@ class Hub:
                     except OSError:
                         pass
                 row["session_closed"] = not alive
+                row.update(self.session_info(t["id"]))
                 row["live"] = t["id"] in self.sheets
                 row["history"] = t.get("history", [])[-5:]
                 out.append(row)
@@ -3821,6 +3917,11 @@ def run_hub(args, parser):
                 body = {"exists": bool(t), "boot": sheet.boot if sheet else None,
                         "submitted": bool(sheet and sheet.submitted and sheet.boot == data.get("boot"))}
                 h._send(200, "application/json", json.dumps(body).encode())
+            elif route_.path == "/api/admin/beat":
+                hub.beat(data)
+                h._send(200, "application/json", b'{"ok": true}')
+            elif route_.path == "/api/admin/listen":
+                h._send(200, "application/json", json.dumps({"threads": hub.listen(data)}).encode())
             elif route_.path == "/api/admin/finish":
                 ok = hub.finish(data["items_file"])
                 h._send(200, "application/json", json.dumps({"ok": ok}).encode())
@@ -3885,6 +3986,8 @@ def run_hub(args, parser):
 def session_pid():
     """The process id of the agent session (Claude Code, Codex) this command runs under, or 0.
     The hub uses it to tell a thread Claude is working on from one whose session has closed."""
+    if os.environ.get("REVIEW_SHEET_SESSION_PID"):   # for tests
+        return int(os.environ["REVIEW_SHEET_SESSION_PID"])
     pid = os.getppid()
     for _ in range(12):
         try:
@@ -3931,6 +4034,12 @@ def post_to_hub(info, args):
         raise RuntimeError(res["error"])
     print(f"Review cards at {res['url']}", flush=True)
     print(f"Edit requests land in {res['requests']}", flush=True)
+    try:
+        hooked = "hub_hooks.py" in hook_settings_path().read_text()
+    except OSError:
+        hooked = False
+    if hooked:
+        print("Notes and edit requests wake this session by themselves, so no listener is needed.", flush=True)
     print(f"Attachments land in {res['attachments']}", flush=True)
     if args.open:
         open_in_browser(res["url"])
@@ -4073,6 +4182,73 @@ def install_hub(args):
     print(f"The hub did not start; see {log}")
 
 
+HOOK_SCRIPT = Path(__file__).resolve().with_name("hub_hooks.py")
+
+
+def hook_settings_path():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+
+
+def _without_our_hooks(hooks):
+    """The settings' hooks with this tool's entries taken out, leaving every other tool's alone."""
+    out = {}
+    for event, groups in (hooks or {}).items():
+        kept = []
+        for g in groups if isinstance(groups, list) else []:
+            inner = [h for h in g.get("hooks", []) if "hub_hooks.py" not in str(h.get("command", ""))]
+            if inner:
+                kept.append(dict(g, hooks=inner))
+            elif not g.get("hooks"):
+                kept.append(g)
+        if kept:
+            out[event] = kept
+    return out
+
+
+def install_hooks(quiet=False):
+    """Add the hub's hooks to Claude Code's user settings, so every session reports in and hears notes."""
+    path = hook_settings_path()
+    try:
+        settings = json.loads(path.read_text()) if path.exists() else {}
+    except ValueError:
+        print(f"Could not read {path}, so the hooks were not added. Fix the file and run --install-hooks again.")
+        return False
+    py = shlex.quote(sys.executable)
+    script = shlex.quote(str(HOOK_SCRIPT))
+    beat = {"type": "command", "command": f"{py} {script} beat", "async": True, "timeout": 10}
+    watch = {"type": "command", "command": f"{py} {script} watch", "async": True, "asyncRewake": True, "timeout": 86400}
+    hooks = _without_our_hooks(settings.get("hooks"))
+    hooks.setdefault("PostToolUse", []).append({"matcher": "*", "hooks": [beat]})
+    hooks.setdefault("UserPromptSubmit", []).append({"hooks": [beat]})
+    hooks.setdefault("SessionStart", []).append({"hooks": [watch]})
+    hooks.setdefault("Stop", []).append({"hooks": [watch]})
+    settings["hooks"] = hooks
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        shutil.copy2(path, path.with_name(path.name + ".before-review-sheet"))
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(settings, indent=2) + "\n")
+    os.replace(tmp, path)
+    if not quiet:
+        print(f"Hooks added to {path}. Every Claude Code session now tells the hub when it is working, and wakes up for your notes.")
+    return True
+
+
+def uninstall_hooks():
+    path = hook_settings_path()
+    try:
+        settings = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    settings["hooks"] = _without_our_hooks(settings.get("hooks"))
+    if not settings["hooks"]:
+        settings.pop("hooks")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(settings, indent=2) + "\n")
+    os.replace(tmp, path)
+    print(f"Hooks removed from {path}.")
+
+
 def uninstall_hub():
     label = "co.review-sheet.hub"
     plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
@@ -4099,6 +4275,9 @@ def main():
     parser.add_argument("--hub", action="store_true", help="run the hub: one link for every thread")
     parser.add_argument("--install-hub", action="store_true", help="start the hub now and at every login (macOS)")
     parser.add_argument("--uninstall-hub", action="store_true", help="stop the hub and remove it from login")
+    parser.add_argument("--install-hooks", action="store_true",
+                        help="add Claude Code hooks so sessions report to the hub and wake for notes (done by --install-hub)")
+    parser.add_argument("--uninstall-hooks", action="store_true", help="remove those hooks")
     parser.add_argument("--standalone", action="store_true", help="serve this sheet on its own even when a hub is running")
     parser.add_argument("--practice", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--secure", action="store_true",
@@ -4106,9 +4285,17 @@ def main():
     args = parser.parse_args()
     if args.install_hub:
         install_hub(args)
+        install_hooks()
+        return
+    if args.install_hooks:
+        install_hooks()
+        return
+    if args.uninstall_hooks:
+        uninstall_hooks()
         return
     if args.uninstall_hub:
         uninstall_hub()
+        uninstall_hooks()
         return
     if args.hub:
         run_hub(args, parser)

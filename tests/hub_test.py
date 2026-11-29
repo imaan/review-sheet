@@ -64,6 +64,7 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="review-hub-test-"))
     env = dict(os.environ, HOME=str(work), REVIEW_SHEET_TTS="browser")
     env.pop("REVIEW_SHEET_BROWSER", None)
+    env.pop("CLAUDE_CONFIG_DIR", None)
     items = work / "items.json"
     items.write_text((ROOT / "examples" / "commute-film.json").read_text())
     procs = []
@@ -95,7 +96,7 @@ def main():
         def post_round(n):
             out = work / f"round{n}.json"
             p = subprocess.Popen([sys.executable, SCRIPT, str(items), "--out", str(out)],
-                                 stdout=subprocess.PIPE, text=True, env=env, cwd=work)
+                                 stdout=subprocess.PIPE, text=True, env=dict(env, REVIEW_SHEET_SESSION_PID=str(os.getpid())), cwd=work)
             procs.append(p)
             line = p.stdout.readline()
             mm = re.search(r"(http://\S+/t/([0-9a-f]{10}))/\?t=", line)
@@ -103,6 +104,33 @@ def main():
             return p, out, mm.group(1), mm.group(2)
 
         p1, out1, turl, tid = post_round(1)
+        # Hooks: the session reports in, and a watcher wakes it with the user's notes.
+        hooks = [sys.executable, str(ROOT / "hub_hooks.py")]
+        hook_env = dict(env, REVIEW_SHEET_SESSION_PID=str(os.getpid()))
+        st = json.loads(get(f"{turl}/status?t={token}")[1])
+        assert not st.get("busy") and not st.get("listening"), "a quiet session looked busy"
+        subprocess.run(hooks + ["beat"], input=json.dumps({"hook_event_name": "PostToolUse", "session_id": "abc-123-def",
+                       "cwd": str(work), "tool_name": "TodoWrite", "tool_input": {"todos": [{"content": "Fix the clock", "status": "in_progress"}]}}),
+                       text=True, env=hook_env, check=True)
+        st = json.loads(get(f"{turl}/status?t={token}")[1])
+        assert st["busy"] and st["todos"][0]["text"] == "Fix the clock", "a step did not show the session as busy"
+        assert "claude --resume abc-123-def" in st.get("resume", ""), "no restart command"
+        watcher = subprocess.Popen(hooks + ["watch"], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=hook_env)
+        procs.append(watcher)
+        watcher.stdin.write(json.dumps({"hook_event_name": "Stop", "session_id": "abc-123-def"})); watcher.stdin.close()
+        import time as _t0
+        for _ in range(50):
+            st = json.loads(get(f"{turl}/status?t={token}")[1])
+            if st.get("listening"):
+                break
+            _t0.sleep(0.2)
+        assert st.get("listening") and not st.get("busy"), "an idle session with a watcher did not show as listening"
+        second = subprocess.run(hooks + ["watch"], input="{}", text=True, env=hook_env, timeout=10)
+        assert second.returncode == 0, "a second watcher did not leave it to the first"
+        boot0 = st["boot"]
+        assert get(f"{turl}/request-edit?t={token}&b={boot0}", json.dumps({"card_id": "opening", "text": "Shorter opening"}).encode())[0] == 200
+        assert watcher.wait(timeout=15) == 2, "the watcher did not wake the session"
+        assert "Shorter opening" in watcher.stderr.read(), "the wake message lacks the note"
         assert turl.startswith(base), "the thread is not on the hub"
         status, page = get(f"{turl}/?t={token}")
         assert status == 200 and b"Morning commute film" in page
@@ -156,6 +184,19 @@ def main():
         # Thread names come from the worktree folder, and no two threads share a colour.
         check = subprocess.run([sys.executable, "-c", COLOUR_CHECK, str(ROOT)], capture_output=True, text=True, env=env, cwd=work)
         assert check.returncode == 0, "naming or colour check failed: " + check.stderr[-600:]
+        # Installing the hooks keeps other tools' hooks and never adds ours twice.
+        cfg = work / ".claude" / "settings.json"
+        cfg.parent.mkdir(exist_ok=True)
+        cfg.write_text(json.dumps({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other-tool"}]}]}}))
+        for _ in range(2):
+            subprocess.run([sys.executable, SCRIPT, "--install-hooks"], capture_output=True, text=True, env=env, check=True)
+        conf = json.loads(cfg.read_text())
+        stop = [h["command"] for g in conf["hooks"]["Stop"] for h in g["hooks"]]
+        assert "other-tool" in stop and sum("hub_hooks.py" in c for c in stop) == 1 and conf["model"] == "x", stop
+        assert any(h.get("asyncRewake") for g in conf["hooks"]["SessionStart"] for h in g["hooks"])
+        subprocess.run([sys.executable, SCRIPT, "--uninstall-hooks"], capture_output=True, text=True, env=env, check=True)
+        conf = json.loads(cfg.read_text())
+        assert conf["hooks"] == {"Stop": [{"hooks": [{"type": "command", "command": "other-tool"}]}]}, conf
         print(f"ok  (files in {work})")
     finally:
         for p in procs:

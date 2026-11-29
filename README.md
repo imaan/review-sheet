@@ -75,6 +75,8 @@ python3 ~/.claude/skills/review-sheet/serve_review_cards.py --install-hub --lan
 
 This starts the hub now and at every login (macOS). Use `--phone` in place of `--lan` to reach it over Tailscale, and add `--secure` to serve it on Tailscale's private HTTPS address, which a phone home screen app needs for notifications (turn on HTTPS certificates in the Tailscale admin console first). Sessions need no changes. When a hub is running, a sheet goes to the hub instead of starting its own server. `--uninstall-hub` stops it.
 
+The install also adds Claude Code hooks to `~/.claude/settings.json`, next to any you already have. After every step a session tells the hub it is working, which shows on the waiting page with its checklist. When a session goes idle, a watcher waits for your notes and wakes it the moment one arrives. When a session has closed, the thread shows the command that picks it up again. So a thread is always working, idle and listening, or closed. `--install-hooks` and `--uninstall-hooks` add or remove just the hooks.
+
 ## The Claude app, Codex and other MCP clients
 
 `mcp_server.py` lets any MCP client send sheets to the hub and read the answers, including the Claude desktop app, which has no terminal. It offers three tools: send a sheet, wait for the answers, and finish a review. Add it to the client's MCP settings, for example in the Claude desktop app's `claude_desktop_config.json`:
