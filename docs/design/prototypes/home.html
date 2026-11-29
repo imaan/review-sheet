@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f6f5f2">
+<title>Come back to your work</title>
+<link rel="stylesheet" href="proto.css">
+<style>
+.wrap { padding: calc(20px + env(safe-area-inset-top)) 16px 120px; }
+.date { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.hello { font-size: 30px; font-weight: 700; margin-top: 4px; }
+.summary { font-size: 17px; color: var(--muted); margin: 8px 0 28px; max-width: 36em; }
+.summary b { color: var(--ink); font-weight: 600; }
+.section { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; margin: 28px 0 10px; }
+
+.need { display: grid; gap: 12px; }
+.needcard { display: flex; flex-direction: column; gap: 14px; text-align: left; width: 100%; padding: 18px; border-radius: var(--r); background: var(--tint); color: var(--ink); text-decoration: none; }
+.needcard:active { transform: scale(0.98); }
+.needcard .top { display: flex; align-items: center; gap: 12px; }
+.needcard .proj { font-size: 13px; font-weight: 600; color: var(--c); }
+.needcard .name { font-size: 13px; color: var(--muted); }
+.needcard h3 { font-size: 21px; line-height: 1.25; }
+.needcard .foot { display: flex; justify-content: space-between; align-items: center; font-size: 14px; color: var(--muted); }
+.needcard .go { background: var(--c); color: #fff; border-radius: 999px; padding: 8px 16px; font-weight: 600; font-size: 15px; }
+
+.rows { background: var(--card); border-radius: var(--r); box-shadow: var(--shadow); }
+.row { display: flex; gap: 12px; padding: 14px 16px; align-items: flex-start; }
+.row + .row { border-top: 1px solid var(--line); }
+.row .body { flex: 1; min-width: 0; }
+.row .t { font-weight: 600; }
+.row .s { font-size: 14px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+.live { width: 8px; height: 8px; border-radius: 50%; background: var(--c); flex: none; animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) { .live { animation: none; } }
+.dots { display: flex; gap: 4px; margin-top: 8px; }
+.dots i { height: 4px; flex: 1; border-radius: 2px; background: var(--line); }
+.dots i.done { background: var(--c); }
+.dots i.doing { background: var(--c); opacity: 0.4; }
+.todo { margin: 10px 0 0; padding: 0; list-style: none; font-size: 14px; }
+.todo li { padding: 2px 0; color: var(--muted); }
+.todo li.doing { color: var(--ink); }
+.todo li.done { text-decoration: line-through; }
+.pick { font-size: 14px; font-weight: 600; color: var(--c); padding: 8px 4px; min-height: 40px; }
+details.paused summary { list-style: none; cursor: pointer; }
+details.paused summary::-webkit-details-marker { display: none; }
+
+.fab { position: fixed; right: 16px; bottom: calc(68px + env(safe-area-inset-bottom)); display: flex; gap: 8px; }
+.fab button { background: var(--card); box-shadow: var(--shadow); border-radius: 999px; padding: 12px 16px; font-weight: 600; font-size: 15px; min-height: 44px; }
+.fab .new { background: var(--ink); color: #fff; }
+
+.sheet { position: fixed; inset: 0; z-index: 50; display: none; }
+.sheet.open { display: block; }
+.sheet .scrim { position: absolute; inset: 0; background: rgb(0 0 0 / 0.25); }
+.sheet .panel { position: absolute; left: 0; right: 0; bottom: 0; background: var(--card); border-radius: 20px 20px 0 0; padding: 20px 16px calc(24px + env(safe-area-inset-bottom)); animation: up 220ms cubic-bezier(0.2, 0.9, 0.3, 1); }
+@keyframes up { from { transform: translateY(40px); opacity: 0; } }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 14px; }
+.chip { border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; font-size: 14px; min-height: 36px; }
+.chip[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+textarea { width: 100%; font: inherit; font-size: 16px; border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-height: 96px; resize: vertical; background: var(--bg); }
+.sheetfoot { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; }
+.sheetfoot .send { background: var(--ink); color: #fff; border-radius: 999px; padding: 10px 18px; font-weight: 600; }
+.mic { width: 44px; height: 44px; border-radius: 50%; background: var(--bg); display: grid; place-items: center; }
+
+/* Mac: a rail of projects, the work in the middle, chat only when asked for. */
+[data-view="mac"] body { display: grid; grid-template-columns: 248px 1fr; min-height: 100vh; }
+.rail { padding: 24px 12px; border-right: 1px solid var(--line); position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 2px; }
+.rail .brand { font-weight: 700; padding: 0 10px 16px; }
+.rail button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border-radius: 10px; text-align: left; font-size: 15px; }
+.rail button[aria-current="true"] { background: var(--card); box-shadow: var(--shadow); }
+.rail .count { margin-left: auto; font-size: 13px; color: var(--muted); }
+.rail .spacer { flex: 1; }
+[data-view="mac"] .wrap { padding: 40px 48px 120px; max-width: 1180px; }
+[data-view="mac"] .need { grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
+[data-view="mac"] .needcard { min-height: 210px; justify-content: space-between; }
+[data-view="mac"] .fab { position: absolute; top: 36px; right: 48px; bottom: auto; }
+[data-view="mac"] .sheet .panel { left: auto; top: 0; width: 420px; border-radius: 0; animation-name: side; }
+@keyframes side { from { transform: translateX(40px); opacity: 0; } }
+[data-view="mac"] .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+</style>
+</head>
+<body>
+<nav class="rail mac-only" id="rail" aria-label="Projects"></nav>
+<main class="wrap">
+  <div class="date" id="date"></div>
+  <h1 class="hello">Good morning</h1>
+  <p class="summary" id="summary"></p>
+  <div class="section">Needs you</div>
+  <div class="need" id="need"></div>
+  <div class="cols">
+    <div><div class="section">In progress</div><div class="rows" id="progress"></div></div>
+    <div><details class="paused"><summary class="section" id="pausedlabel"></summary><div class="rows" id="paused"></div></details></div>
+  </div>
+</main>
+<div class="fab"><button type="button" data-open="ask">Ask</button><button type="button" class="new" data-open="new">New thread</button></div>
+
+<div class="sheet" id="ask" role="dialog" aria-label="Ask about your work"><div class="scrim" data-close></div><div class="panel">
+  <h2 style="font-size:20px">Ask about your work</h2>
+  <div class="chips" id="scope"><button class="chip" aria-pressed="true">Everything</button><button class="chip">Review Sheet</button><button class="chip">Core context</button><button class="chip" aria-pressed="true">Last 5 days</button></div>
+  <textarea placeholder="What did I decide about snooze?"></textarea>
+  <div class="sheetfoot"><button class="mic" aria-label="Talk">&#127908;</button><button class="send" data-close>Ask</button></div>
+</div></div>
+<div class="sheet" id="new" role="dialog" aria-label="Start a thread"><div class="scrim" data-close></div><div class="panel">
+  <h2 style="font-size:20px">Start a thread</h2>
+  <p class="muted" style="margin:6px 0 12px">Talk it through or type it. Add any files you already have. The first round of cards follows.</p>
+  <div class="chips"><button class="chip" aria-pressed="true">Review Sheet</button><button class="chip">Core context</button><button class="chip">Micro services</button><button class="chip">New project</button></div>
+  <textarea placeholder="What do you want to work on?"></textarea>
+  <div class="sheetfoot"><span style="display:flex;gap:8px"><button class="mic" aria-label="Talk">&#127908;</button><button class="mic" aria-label="Attach">&#128206;</button></span><button class="send" data-close>Start</button></div>
+</div></div>
+
+<div class="protobar"><a href="index.html">Prototypes</a><button data-switch="phone">Phone</button><button data-switch="mac">Mac</button></div>
+<script src="proto.js"></script>
+<script>
+var P = proto, D = P.data, E = P.esc;
+document.getElementById('date').textContent = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+var need = D.threads.filter(function (t) { return t.state === 'waiting'; });
+var prog = D.threads.filter(function (t) { return t.state === 'working' || t.state === 'idle'; });
+var paused = D.threads.filter(function (t) { return t.state === 'paused'; });
+var mins = need.reduce(function (a, t) { return a + t.minutes; }, 0);
+document.getElementById('summary').innerHTML = '<b>' + need.length + ' threads need you</b>, about ' + mins + ' minutes in all. ' +
+  'One is working overnight and one is idle, waiting for a note. Nothing has broken.';
+function vars(t) { return '--c:' + P.colour(t.project) + ';--tint:' + P.tint(t.project); }
+document.getElementById('need').innerHTML = need.map(function (t) {
+  return '<a class="needcard tap" href="react.html" style="' + vars(t) + '"><div class="top">' + P.icon(t.name, t.project, 40) +
+    '<div><div class="proj">' + E(D.project(t.project).name) + '</div><div class="name">' + E(t.name) + '</div></div></div>' +
+    '<h3>' + E(t.title) + '</h3><div class="foot"><span class="num">' + t.cards + ' cards, about ' + t.minutes + ' min</span><span class="go">Open</span></div></a>';
+}).join('');
+function progRow(t) {
+  var todos = t.todos || [];
+  return '<div class="row" style="' + vars(t) + '">' + P.icon(t.name, t.project, 32) + '<div class="body"><div class="t">' + E(t.title) + '</div>' +
+    '<div class="s">' + (t.state === 'working' ? '<span class="live"></span><span data-step="' + t.id + '">' + E(t.step) + '</span>' : 'Idle and listening. A note wakes it.') + '</div>' +
+    (todos.length ? '<div class="dots">' + todos.map(function (x) { return '<i class="' + x.s + '"></i>'; }).join('') + '</div>' +
+      '<ul class="todo mac-only">' + todos.map(function (x) { return '<li class="' + x.s + '">' + E(x.t) + '</li>'; }).join('') + '</ul>' : '') +
+    '</div>' + (t.state === 'idle' ? '<a class="pick" href="waiting.html">Add a note</a>' : '<a class="pick" href="waiting.html">Look</a>') + '</div>';
+}
+document.getElementById('progress').innerHTML = prog.map(progRow).join('');
+document.getElementById('pausedlabel').textContent = paused.length + ' paused';
+document.getElementById('paused').innerHTML = paused.map(function (t) {
+  return '<div class="row" style="' + vars(t) + '">' + P.icon(t.name, t.project, 32) + '<div class="body"><div class="t">' + E(t.title) + '</div><div class="s">' + E(t.since) + '</div></div><button class="pick">Pick back up</button></div>';
+}).join('');
+document.getElementById('rail').innerHTML = '<div class="brand">Review Sheet</div><button aria-current="true">Everything<span class="count">' + D.threads.length + '</span></button>' +
+  D.projects.map(function (p) {
+    var n = D.threads.filter(function (t) { return t.project === p.id && t.state === 'waiting'; }).length;
+    return '<button>' + P.icon(p.id, p.id, 24) + E(p.name) + '<span class="count">' + (n ? n + ' waiting' : '') + '</span></button>';
+  }).join('') + '<div class="spacer"></div><button>+ New project</button>';
+/* The working thread's step moves on, as a real one would. */
+var steps = ['Copying save 31 of 144 into Karakeep', 'Copying save 32 of 144 into Karakeep', 'Writing the transcript page for save 32', 'Pausing between saves to stay gentle with Instagram', 'Copying save 33 of 144 into Karakeep'], si = 0;
+setInterval(function () { var el = document.querySelector('[data-step="t2"]'); if (el) el.textContent = steps[++si % steps.length]; }, 3500);
+document.addEventListener('click', function (e) {
+  var o = e.target.closest('[data-open]'); if (o) document.getElementById(o.getAttribute('data-open')).classList.add('open');
+  if (e.target.closest('[data-close]')) document.querySelectorAll('.sheet').forEach(function (s) { s.classList.remove('open'); });
+  var c = e.target.closest('.chip'); if (c) c.setAttribute('aria-pressed', c.getAttribute('aria-pressed') !== 'true');
+});
+P.layout();
+</script>
+</body>
+</html>

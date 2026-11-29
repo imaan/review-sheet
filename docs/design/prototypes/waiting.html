@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Wait while it works</title>
+<link rel="stylesheet" href="proto.css">
+<style>
+body { background: var(--c); color: #fff; }
+.stage { min-height: 100dvh; display: flex; flex-direction: column; padding: calc(20px + env(safe-area-inset-top)) 20px calc(150px + env(safe-area-inset-bottom)); }
+.who { display: flex; align-items: center; gap: 10px; font-size: 14px; opacity: 0.85; }
+.who b { font-weight: 600; }
+.status { margin: 12vh 0 8px; }
+.status h1 { font-size: 34px; line-height: 1.15; font-weight: 700; }
+.status p { font-size: 17px; opacity: 0.8; margin: 10px 0 0; max-width: 28em; }
+.panel { background: rgb(255 255 255 / 0.12); border-radius: var(--r); padding: 16px; margin-top: 24px; }
+.panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; opacity: 0.75; font-weight: 600; margin-bottom: 8px; }
+.list { list-style: none; margin: 0; padding: 0; }
+.list li { display: flex; gap: 10px; align-items: flex-start; padding: 7px 0; transition: opacity 300ms ease-out; }
+.list li .mark { width: 20px; height: 20px; flex: none; border-radius: 50%; border: 2px solid rgb(255 255 255 / 0.5); margin-top: 2px; display: grid; place-items: center; font-size: 12px; }
+.list li.done { opacity: 0.6; }
+.list li.done .mark { background: #fff; color: var(--c); border-color: #fff; }
+.list li.doing .mark { border-color: #fff; border-top-color: transparent; animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .list li.doing .mark { animation: none; border-top-color: #fff; } }
+.list li.new { animation: arrive 400ms ease-out; }
+@keyframes arrive { from { opacity: 0; transform: translateY(-6px); } }
+.step { font-size: 14px; opacity: 0.75; margin-top: 8px; min-height: 1.5em; }
+details.sent summary { list-style: none; cursor: pointer; font-weight: 600; display: flex; justify-content: space-between; min-height: 32px; align-items: center; }
+details.sent summary::-webkit-details-marker { display: none; }
+details.sent summary::after { content: "Show"; font-weight: 400; opacity: 0.7; }
+details.sent[open] summary::after { content: "Hide"; }
+.ans { padding: 8px 0; border-top: 1px solid rgb(255 255 255 / 0.15); font-size: 15px; }
+.ans .v { font-size: 13px; opacity: 0.75; }
+.note { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(64px + env(safe-area-inset-bottom)); width: min(440px, calc(100% - 32px)); }
+.note .pill { width: 100%; background: rgb(0 0 0 / 0.28); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); box-shadow: 0 6px 20px rgb(0 0 0 / 0.18); color: #fff; border-radius: 999px; padding: 12px 18px; text-align: left; min-height: 48px; }
+.note form { display: none; background: #fff; color: var(--ink); border-radius: var(--r); padding: 12px; box-shadow: var(--shadow); }
+.note.open form { display: block; animation: arrive 200ms ease-out; }
+.note.open .pill { display: none; }
+.note textarea { width: 100%; font: inherit; font-size: 16px; border: 0; outline: none; resize: none; min-height: 80px; }
+.note .row { display: flex; justify-content: space-between; align-items: center; }
+.note .send { background: var(--c); color: #fff; border-radius: 999px; padding: 8px 16px; font-weight: 600; }
+.toast { position: fixed; top: calc(16px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); background: #fff; color: var(--ink); padding: 10px 16px; border-radius: 999px; box-shadow: var(--shadow); font-size: 15px; opacity: 0; pointer-events: none; transition: opacity 200ms ease-out; }
+.toast.show { opacity: 1; }
+.ready { display: none; margin-top: 24px; }
+.ready.show { display: block; animation: arrive 400ms ease-out; }
+.ready a { display: inline-block; background: #fff; color: var(--c); font-weight: 700; padding: 14px 24px; border-radius: 999px; text-decoration: none; font-size: 17px; }
+
+/* Mac: the status takes the left of the pane, what you sent sits beside it. */
+[data-view="mac"] .stage { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 48px; padding: 48px 64px 120px; max-width: 1280px; margin: 0 auto; align-content: start; }
+[data-view="mac"] .who { grid-column: 1 / -1; }
+[data-view="mac"] .status { margin-top: 6vh; }
+[data-view="mac"] .status h1 { font-size: 46px; }
+[data-view="mac"] .side { margin-top: 6vh; }
+[data-view="mac"] .note { position: static; transform: none; width: auto; margin-top: 16px; }
+[data-view="mac"] .note .pill { border-radius: var(--r); }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="who" id="who"></div>
+  <div>
+    <div class="status">
+      <h1 id="head">Sent. Claude is on it.</h1>
+      <p id="sub">Nothing needs you here for a while. Go and do something else, and we’ll buzz you when the next round is ready.</p>
+    </div>
+    <div class="panel">
+      <h2>What it’s doing</h2>
+      <ul class="list" id="list"></ul>
+      <div class="step" id="step"></div>
+    </div>
+    <div class="ready" id="ready"><a href="react.html">Open round 18</a></div>
+  </div>
+  <div class="side">
+    <div class="panel">
+      <details class="sent" id="sentbox"><summary>What you sent</summary><div id="answers"></div></details>
+    </div>
+    <div class="note" id="note">
+      <button class="pill" type="button" id="pill">Add a thought or a correction</button>
+      <form id="form"><textarea id="ta" placeholder="Also check the phone layout, I’m on mobile all day"></textarea>
+        <div class="row"><button type="button" id="cancel" class="muted">Cancel</button><button class="send">Send note</button></div></form>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+<div class="protobar"><a href="index.html">Prototypes</a><button data-switch="phone">Phone</button><button data-switch="mac">Mac</button></div>
+<script src="proto.js"></script>
+<script>
+var P = proto, E = P.esc, t = P.data.threads[0];
+document.documentElement.style.setProperty('--c', P.colour(t.project));
+document.querySelector('meta[name=viewport]').insertAdjacentHTML('afterend', '<meta name="theme-color" content="' + P.colour(t.project) + '">');
+document.getElementById('who').innerHTML = P.icon(t.name, t.project, 32) + '<span><b>Review Sheet</b> · ' + E(t.name) + ' · round 17</span>';
+var items = [
+  { t: 'Read your four answers', s: 'done' },
+  { t: 'Pass your note to the Karakeep session', s: 'doing', steps: ['Finding the Karakeep session', 'Sending your note'] },
+  { t: 'Sketch the home screen for phone and Mac', s: 'todo', steps: ['Writing the home screen', 'Checking it at phone width'] },
+  { t: 'Sketch the waiting page', s: 'todo', steps: ['Writing the waiting page'] },
+  { t: 'Sketch reacting to a card', s: 'todo', steps: ['Writing the swipe gestures', 'Adding undo'] },
+  { t: 'Send round 18', s: 'todo', steps: ['Writing the cards'] }
+];
+var answers = [['Stalls are fixed', 'Keep going', ''], ['The Karakeep thread', 'Keep going', 'Yes'], ['What the practice thread is', 'Good', ''], ['Next: prototyping', 'Good', '']];
+document.getElementById('answers').innerHTML = answers.map(function (a) {
+  return '<div class="ans"><div>' + E(a[0]) + '</div><div class="v">' + E(a[1]) + (a[2] ? ' · “' + E(a[2]) + '”' : '') + '</div></div>';
+}).join('');
+function draw() {
+  document.getElementById('list').innerHTML = items.map(function (x) {
+    return '<li class="' + x.s + (x.fresh ? ' new' : '') + '"><span class="mark">' + (x.s === 'done' ? '&#10003;' : '') + '</span><span>' + E(x.t) + '</span></li>';
+  }).join('');
+  items.forEach(function (x) { x.fresh = false; });
+}
+draw();
+/* Simulated progress: each step ticks over, then the next round arrives. */
+var stepIdx = 0;
+function tick() {
+  var cur = items.filter(function (x) { return x.s === 'doing'; })[0];
+  if (!cur) return finish();
+  var st = cur.steps || [];
+  if (stepIdx < st.length) { document.getElementById('step').textContent = 'Now: ' + st[stepIdx++]; return setTimeout(tick, 2200); }
+  cur.s = 'done'; stepIdx = 0;
+  var next = items.filter(function (x) { return x.s === 'todo'; })[0];
+  if (next) next.s = 'doing';
+  draw(); setTimeout(tick, 1200);
+}
+function finish() {
+  document.getElementById('step').textContent = '';
+  document.getElementById('head').textContent = 'Round 18 is ready.';
+  document.getElementById('sub').textContent = 'Five cards, about four minutes.';
+  document.getElementById('ready').classList.add('show');
+  toast('Round 18 is ready');
+}
+setTimeout(tick, 1500);
+function toast(m) { var el = document.getElementById('toast'); el.textContent = m; el.classList.add('show'); setTimeout(function () { el.classList.remove('show'); }, 2600); }
+var note = document.getElementById('note');
+document.getElementById('pill').onclick = function () { note.classList.add('open'); document.getElementById('ta').focus(); };
+document.getElementById('cancel').onclick = function () { note.classList.remove('open'); };
+document.getElementById('form').onsubmit = function (e) {
+  e.preventDefault();
+  var v = document.getElementById('ta').value.trim() || 'Also check the phone layout';
+  note.classList.remove('open'); document.getElementById('ta').value = '';
+  var at = items.findIndex(function (x) { return x.s !== 'done'; });
+  items.splice(at < 0 ? items.length : at + 1, 0, { t: 'Your note: ' + v, s: 'todo', fresh: true, steps: ['Taking your note into account'] });
+  draw(); toast('Claude has your note');
+};
+P.layout();
+</script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+:root {
+  color-scheme: light;
+  --bg: #f6f5f2; --card: #fff; --ink: #1b1c1f; --muted: #6b6a66; --line: #e6e4de;
+  --good: #2f7d4f; --change: #b0681c; --drop: #a33b3b;
+  --r: 16px; --shadow: 0 1px 2px rgb(0 0 0 / 0.05), 0 4px 16px rgb(0 0 0 / 0.05);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent;
+  min-height: 100dvh;
+}
+button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; touch-action: manipulation; }
+button:active { transform: scale(0.96); }
+button, .tap { transition-property: transform, background-color, color, opacity; transition-duration: 150ms; transition-timing-function: ease-out; }
+h1, h2, h3 { text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+.muted { color: var(--muted); }
+.icon { flex: none; display: block; }
+.num { font-variant-numeric: tabular-nums; }
+
+/* The prototype frame: a slim bar that says what this is and switches phone and Mac. */
+.protobar {
+  position: fixed; z-index: 100; left: 50%; bottom: calc(12px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  display: flex; gap: 4px; align-items: center; padding: 4px; border-radius: 999px;
+  background: rgb(27 28 31 / 0.88); color: #fff; font-size: 13px; box-shadow: var(--shadow);
+}
+.protobar a { color: #fff; opacity: 0.7; padding: 6px 10px; text-decoration: none; }
+.protobar button { padding: 6px 12px; border-radius: 999px; color: #fff; opacity: 0.7; min-height: 32px; }
+.protobar button[aria-pressed="true"] { background: rgb(255 255 255 / 0.18); opacity: 1; }
+[data-view="phone"] .mac-only, [data-view="mac"] .phone-only { display: none !important; }
+[data-view="phone"] body { max-width: 480px; margin: 0 auto; }
