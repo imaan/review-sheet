@@ -130,7 +130,11 @@ def watch(event):
                 try:
                     done = int(mark.read_text())
                 except (OSError, ValueError):
-                    done = int(t.get("requests_seen") or 0)   # what was there when the hub took the round
+                    # First look at this thread: deliver what came after the hub took the round. For a thread
+                    # older than the hooks that is unknown, so start from now rather than replay old notes.
+                    seen = t.get("requests_seen")
+                    done = count if seen is None else int(seen)
+                    mark.write_text(str(done))
                 if count > done:
                     with open(req, encoding="utf-8", errors="replace") as f:
                         new = f.read().splitlines()[done:count]

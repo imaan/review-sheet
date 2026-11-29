@@ -3668,9 +3668,15 @@ class Hub:
             s["listen"] = time.time()
             if data.get("session_id"):
                 s["session_id"] = data["session_id"]
-            return [{"id": t["id"], "title": t.get("title", ""), "items_file": t.get("items_file"),
-                     "requests": t.get("requests"), "requests_seen": t.get("requests_seen", 0)}
-                    for t in self.threads.values() if pid and t.get("session_pid") == pid and t.get("requests")]
+            out = []
+            for t in self.threads.values():
+                if not pid or t.get("session_pid") != pid or not t.get("items_file"):
+                    continue
+                items = Path(t["items_file"])   # threads from before the hooks don't record their notes file
+                out.append({"id": t["id"], "title": t.get("title", ""), "items_file": t["items_file"],
+                            "requests": t.get("requests") or str(items.with_name(items.stem + ".edit-requests.jsonl")),
+                            "requests_seen": t.get("requests_seen")})
+            return out
 
     def session_info(self, tid):
         """Is the session behind this thread working, idle and listening, or neither? Hooks report it."""
